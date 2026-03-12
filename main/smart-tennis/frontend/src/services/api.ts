@@ -1,253 +1,344 @@
 import axios from 'axios';
 
-// 使用環境變數或預設值設置 API 基礎 URL
 const API_BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:5000/api';
 
 const api = axios.create({
-  baseURL: API_BASE_URL,
-  timeout: 30000, // 30 seconds
+  baseURL: API_BASE_URL,
+  timeout: 30000,
 });
 
+// ─────────────────────────────────────────────
+// 型別定義
+// ─────────────────────────────────────────────
+
 export interface VideoInfo {
-  duration: number;
-  fps: number;
-  width: number;
-  height: number;
-  frame_count: number;
+  duration: number;
+  fps: number;
+  width: number;
+  height: number;
+  frame_count: number;
 }
 
 export interface UploadResponse {
-  success: boolean;
-  file_id?: string;
-  filename?: string;
-  video_info?: VideoInfo;
-  error?: string;
+  success: boolean;
+  file_id?: string;
+  filename?: string;
+  video_info?: VideoInfo;
+  error?: string;
 }
 
-// 擊球分析的詳細結構
 export interface Shot {
-  frame: number;
-  timestamp: number;
-  type: 'forehand' | 'backhand';
-  side: 'left' | 'right';
-  confidence: number;
-  ball_contact_frame: number;
-  swing_velocity: number;
+  frame: number;
+  timestamp: number;
+  type: 'forehand' | 'backhand';
+  side: 'left' | 'right';
+  confidence: number;
+  ball_contact_frame: number;
+  swing_velocity: number;
+  pose_score?: number;
+  pose_analysis?: {
+    body_rotation: number;
+    arm_extension: number;
+    wrist_height: number;
+    balance_score: number;
+    swing_angle: number;
+  };
 }
 
 export interface SpeedDistribution {
-  range: string;
-  count: number;
-  percentage: number;
+  range: string;
+  count: number;
+  percentage: number;
 }
 
 export interface TrajectorySpeed {
-  trajectory_id: number;
-  speeds: number[];
-  max_speed: number;
-  avg_speed: number;
+  trajectory_id: number;
+  speeds: number[];
+  max_speed: number;
+  avg_speed: number;
+  initial_speed_pixel?: number;
 }
 
-// 單一檔案分析結果的完整結構
+/** 球追蹤模組的回傳結構（替換原本的 any）。 */
+export interface TrackingResults {
+  video_info: {
+    fps: number;
+    width: number;
+    height: number;
+    total_frames: number;
+  };
+  ball_positions: Array<{
+    frame_number: number;
+    timestamp: number;
+    detections: Array<{
+      center: [number, number];
+      bbox: [number, number, number, number];
+      confidence: number;
+      size: [number, number];
+    }>;
+  }>;
+  trajectories: Array<{
+    id: number;
+    start_frame: number;
+    end_frame: number;
+    duration: number;
+    positions: Array<[number, number]>;
+    velocities: number[];
+    avg_velocity: number;
+    max_velocity: number;
+    trajectory_length: number;
+  }>;
+  stability_score: number;
+  pose_enabled: boolean;
+}
+
 export interface AnalysisResults {
-  file_id: string;
-  timestamp: string;
-  tracking: any;
-  shots: {
-    shots: Shot[];
-    total_shots: number;
-    forehand_count: number;
-    backhand_count: number;
-  };
-  speed: {
-    max_speed: number;
-    avg_speed: number;
-    max_speed_kmh: number;
-    avg_speed_kmh: number;
-    speed_distribution: SpeedDistribution[];
-    trajectory_speeds: TrajectorySpeed[];
-  };
-  summary: {
-    total_shots: number;
-    forehand_count: number;
-    backhand_count: number;
-    max_speed: number;
-    avg_speed: number;
-  };
+  file_id: string;
+  timestamp: string;
+  tracking: TrackingResults;
+  shots: {
+    shots: Shot[];
+    total_shots: number;
+    forehand_count: number;
+    backhand_count: number;
+    average_hit_height: number;
+    average_hit_angle: number;
+    pose_available: boolean;
+    pose_analysis: {
+      avg_body_rotation: number;
+      avg_arm_extension: number;
+      avg_knee_bend: number;
+      avg_balance_score: number;
+      dominant_side: 'left' | 'right' | null;
+      pose_detected_frames: number;
+    };
+  };
+  speed: {
+    max_speed: number;
+    avg_speed: number;
+    max_speed_kmh: number;
+    avg_speed_kmh: number;
+    max_initial_speed_kmh: number;
+    avg_initial_speed_kmh: number;
+    calibration_method: string;
+    calibration_required: boolean;
+    speed_distribution: SpeedDistribution[];
+    trajectory_speeds: TrajectorySpeed[];
+  };
+  summary: {
+    total_shots: number;
+    forehand_count: number;
+    backhand_count: number;
+    max_speed: number;
+    avg_speed: number;
+    stabilityScore: number;
+    hitHeight: number;
+    hitAngle: number;
+    initial_speed: number;
+    speed_calibration_required: boolean;
+    pose_available: boolean;
+    pose_score: number;
+    body_rotation: number;
+    arm_extension: number;
+    knee_bend: number;
+    balance_score: number;
+    dominant_side: 'left' | 'right' | null;
+    pose_detected_frames: number;
+  };
 }
 
-
-//批次上傳時，單個檔案上傳成功的返回結果
-export interface BatchUploadFileResult extends UploadResponse {
-    personName: string;
+export interface BatchUploadFileResult {
+  index: number;
+  success: boolean;
+  file_id?: string;
+  filename?: string;
+  person_name?: string;
+  error?: string;
 }
 
-//擴展 AnalysisResults，納入新的指標
 export interface SingleVideoResult extends AnalysisResults {
-    initialVelocity: number; 
-    hitHeight: number;      
-    hitAngle: number;        
-    stabilityScore: number;  
-    swingSpeed: number;      
-    
-    fileName: string; 
-    personName: string; 
+  initialVelocity: number;
+  hitHeight: number;
+  hitAngle: number;
+  stabilityScore: number;
+  swingSpeed: number;
+  fileName: string;
+  personName: string;
 }
 
-// 獲取整個批次結果的頂層結構
 export interface AnalysisBatchData {
-    personName: string; 
-    batchId: string;    
-    results: SingleVideoResult[]; 
+  personName: string;
+  batchId: string;
+  results: SingleVideoResult[];
 }
 
-// 【移除】用於前端傳遞帶有 personName 的 File 物件，改為傳遞純 File
-// interface UploadFileWithPersonName extends File {
-//     personName?: string; 
-// }
+// ─────────────────────────────────────────────
+// 上傳
+// ─────────────────────────────────────────────
 
-// 上傳影片 (單檔案，【修正】傳入純 File 和 personName)
 export const uploadVideo = async (
-  file: File, // 👈 接受純淨的 File 類型
-  personName: string, // 👈 額外傳遞人名
-  onProgress?: (progress: number) => void
+  file: File,
+  personName: string,
+  onProgress?: (progress: number) => void,
 ): Promise<UploadResponse> => {
-  
-  const formData = new FormData();
-  
-  //確保 FormData 正確地包含檔案本身和其名稱 (file 必須是 Blob 實例)
-  formData.append('video', file, file.name); 
+  const formData = new FormData();
+  formData.append('video', file, file.name);
+  if (personName) {
+    formData.append('person_name', personName);
+  }
 
-  if (personName) {
-      formData.append('person_name', personName); // 傳遞人名給後端
-  }
-  
-  try {
-    const response = await api.post('/upload', formData, {
-      headers: {
-        'Content-Type': 'multipart/form-data',
-      },
-      onUploadProgress: (progressEvent) => {
-        if (progressEvent.total && onProgress) {
-          const progress = (progressEvent.loaded / progressEvent.total) * 100;
-          onProgress(progress);
-        }
-      },
-    });
-
-    // 成功時返回後端響應
-    return response.data;
-
-  } catch (error: any) {
-    // 處理 Axios 拋出的錯誤 (4xx/5xx 狀態碼)
-    const errorMessage = error.response?.data?.error || '網路連線或伺服器上傳處理失敗';
-
-    //返回 UploadResponse 類型，供前端 MultiUploadPage 檢查 result.success
-    return { 
-        success: false, 
-        error: errorMessage
-    };
-  }
+  try {
+    const response = await api.post('/upload', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      onUploadProgress: (e) => {
+        if (e.total && onProgress) onProgress((e.loaded / e.total) * 100);
+      },
+    });
+    return response.data;
+  } catch (error: any) {
+    return {
+      success: false,
+      error: error.response?.data?.error || '網路連線或伺服器上傳處理失敗',
+    };
+  }
 };
 
-//多檔案上傳函數 (保持不變)
+/** 每個檔案攜帶各自的 personName，後端逐一儲存。 */
 export const uploadBatchVideos = async (
-    files: { file: File; personName: string }[],
-    onProgress?: (progress: number) => void
+  files: { file: File; personName: string }[],
+  onProgress?: (progress: number) => void,
 ): Promise<{ success: boolean; batchId: string; results: BatchUploadFileResult[] }> => {
+  if (files.length === 0) throw new Error('沒有影片檔案可以上傳');
 
-    if (files.length === 0) {
-        throw new Error('沒有影片檔案可以上傳');
-    }
+  const formData = new FormData();
+  files.forEach((item, index) => {
+    if (item.file?.name) {
+      formData.append(`video_${index}`, item.file, item.file.name);
+      // 每個檔案對應各自的人名
+      formData.append(`person_name_${index}`, item.personName || '未命名球員');
+    }
+  });
 
-    const formData = new FormData();
-    formData.append('person_name', files[0].personName || '未命名'); 
-    
-    files.forEach((item, index) => {
-        if (item.file && item.file.name) {
-            formData.append(`video_${index}`, item.file, item.file.name);
-        }
-    });
-
-    try {
-        const response = await api.post('/multi-upload', formData, {
-            headers: { 'Content-Type': 'multipart/form-data' },
-            onUploadProgress: (progressEvent) => {
-                if (progressEvent.total && onProgress) {
-                    const progress = (progressEvent.loaded / progressEvent.total) * 100;
-                    onProgress(progress);
-                }
-            },
-        });
-        
-        return response.data; 
-    } catch (error: any) {
-        throw new Error(error.response?.data?.error || '批量上傳失敗');
-    }
+  try {
+    const response = await api.post('/multi-upload', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      onUploadProgress: (e) => {
+        if (e.total && onProgress) onProgress((e.loaded / e.total) * 100);
+      },
+    });
+    return response.data;
+  } catch (error: any) {
+    throw new Error(error.response?.data?.error || '批量上傳失敗');
+  }
 };
 
+// ─────────────────────────────────────────────
+// 分析（polling 機制）
+// ─────────────────────────────────────────────
 
-// 開始分析 (單檔案，保持原始函數)
-export const analyzeVideo = async (fileId: string): Promise<AnalysisResults> => {
-  try {
-    const response = await api.post(`/analyze/${fileId}`, null, { timeout: 0 }); 
-    return response.data.results;
-  } catch (error: any) {
-    throw new Error(error.response?.data?.error || '分析失敗');
-  }
+const POLL_INTERVAL_MS = 2000;
+
+/**
+ * 啟動單一影片分析並輪詢直到完成。
+ * @param onStatusChange 每次輪詢時呼叫，傳入當前 status 字串
+ */
+export const analyzeVideo = async (
+  fileId: string,
+  onStatusChange?: (status: string) => void,
+): Promise<AnalysisResults> => {
+  // 1. 啟動分析（後端立即回傳 202）
+  const startResp = await api.post(`/analyze/${fileId}`, null);
+  if (!startResp.data.success) {
+    throw new Error(startResp.data.error || '無法啟動分析');
+  }
+
+  // 2. 輪詢狀態直到 completed 或 failed
+  while (true) {
+    await new Promise<void>((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+
+    const statusResp = await api.get(`/analyze-status/${fileId}`);
+    const { status, results, error } = statusResp.data as {
+      status: string;
+      results?: AnalysisResults;
+      error?: string;
+    };
+
+    if (onStatusChange) onStatusChange(status);
+
+    if (status === 'completed' && results) return results;
+    if (status === 'failed') throw new Error(error || '分析失敗');
+    // status === 'processing' → 繼續等待
+  }
 };
 
-//開始批次分析 (保持不變)
-export const analyzeBatchVideos = async (batchId: string): Promise<{ success: boolean }> => {
-    try {
-        const response = await api.post(`/analyze-batch/${batchId}`, null, { timeout: 0 });
-        return response.data;
-    } catch (error: any) {
-        throw new Error(error.response?.data?.error || '批次分析失敗');
-    }
+/**
+ * 啟動批次分析並輪詢直到整批完成。
+ * @param onStatusChange 每次輪詢時呼叫
+ */
+export const analyzeBatchVideos = async (
+  batchId: string,
+  onStatusChange?: (status: string) => void,
+): Promise<{ success: boolean }> => {
+  const startResp = await api.post(`/analyze-batch/${batchId}`, null);
+  if (!startResp.data.success) {
+    throw new Error(startResp.data.error || '無法啟動批次分析');
+  }
+
+  while (true) {
+    await new Promise<void>((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+
+    const batchResp = await api.get(`/batch-results/${batchId}`);
+    const data = batchResp.data as AnalysisBatchData & { status?: string };
+
+    if (onStatusChange) onStatusChange(data.status ?? 'processing');
+
+    // 所有個別 file 都完成（analyzed 或 failed）才結束輪詢
+    const allDone = (data.results ?? []).every(
+      (r: any) => r.status === 'analyzed' || r.status === 'failed',
+    );
+    if (allDone) return { success: true };
+  }
 };
 
+// ─────────────────────────────────────────────
+// 讀取結果
+// ─────────────────────────────────────────────
 
-// 獲取分析結果 (單檔案，保持不變)
 export const getResults = async (fileId: string): Promise<AnalysisResults> => {
-  try {
-    const response = await api.get(`/results/${fileId}`);
-    return response.data;
-  } catch (error: any) {
-    throw new Error(error.response?.data?.error || '獲取結果失敗');
-  }
+  try {
+    const response = await api.get(`/results/${fileId}`);
+    return response.data;
+  } catch (error: any) {
+    throw new Error(error.response?.data?.error || '獲取結果失敗');
+  }
 };
 
-//獲取批次分析結果 (保持不變)
 export const getBatchResults = async (batchId: string): Promise<AnalysisBatchData> => {
-    try {
-        const response = await api.get(`/batch-results/${batchId}`);
-        return response.data;
-    } catch (error: any) {
-        throw new Error(error.response?.data?.error || '獲取批次結果失敗');
-    }
+  try {
+    const response = await api.get(`/batch-results/${batchId}`);
+    return response.data;
+  } catch (error: any) {
+    throw new Error(error.response?.data?.error || '獲取批次結果失敗');
+  }
 };
 
+// ─────────────────────────────────────────────
+// URL 輔助 / 健康檢查
+// ─────────────────────────────────────────────
 
-// 獲取原始影片 URL (保持不變)
-export const getVideoUrl = (fileId: string): string => {
-  return `${API_BASE_URL}/video/${fileId}`;
-};
+export const getVideoUrl = (fileId: string): string =>
+  `${API_BASE_URL}/video/${fileId}`;
 
-// 獲取處理後影片 URL (保持不變)
-export const getProcessedVideoUrl = (fileId: string): string => {
-  const ts = Date.now();
-  return `${API_BASE_URL}/processed-video/${fileId}?t=${ts}`;
-};
+export const getProcessedVideoUrl = (fileId: string): string =>
+  `${API_BASE_URL}/processed-video/${fileId}?t=${Date.now()}`;
 
-// 健康檢查 (保持不變)
 export const healthCheck = async (): Promise<{ status: string; timestamp: string }> => {
-  try {
-    const response = await api.get('/health');
-    return response.data;
-  } catch (error: any) {
-    throw new Error('無法連接到後端服務');
-  }
+  try {
+    const response = await api.get('/health');
+    return response.data;
+  } catch {
+    throw new Error('無法連接到後端服務');
+  }
 };
 
 export default api;

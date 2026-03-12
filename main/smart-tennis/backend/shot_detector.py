@@ -8,9 +8,9 @@ from collections import deque
 import math
 import os
 
-# 嘗試導入姿態檢測模組
+# 使用單例管理器，避免多次重複載入 YOLO Pose 模型
 try:
-    from pose_detector import PoseDetector
+    from pose_detector_singleton import get_pose_detector
     POSE_AVAILABLE = True
 except ImportError:
     POSE_AVAILABLE = False
@@ -38,11 +38,13 @@ class ShotDetector:
         self.shot_window = 30  # 擊球間隔最小幀數
         self.velocity_spike_ratio = 1.5  # 速度突增比例
 
-        # 初始化姿態檢測器
+        # 取得 PoseDetector 單例
         if self.use_pose:
             try:
-                print(f"🏃 初始化姿態辨識 (YOLO11{pose_model_size}-pose)...")
-                self.pose_detector = PoseDetector(model_size=pose_model_size)
+                print(f"🏃 取得姿態辨識 singleton (YOLO11{pose_model_size}-pose)...")
+                self.pose_detector = get_pose_detector(model_size=pose_model_size)
+                if self.pose_detector is None:
+                    raise RuntimeError("PoseDetector 初始化失敗")
                 print("✅ 姿態辨識已啟用")
             except Exception as e:
                 print(f"⚠️ 姿態辨識初始化失敗: {e}")

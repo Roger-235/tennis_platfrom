@@ -8,9 +8,9 @@ from typing import List, Dict, Optional, Tuple
 from dataclasses import dataclass
 import os
 
-# 導入姿態檢測器
+# 使用單例管理器，避免多次重複載入 YOLO Pose 模型
 try:
-    from pose_detector import PoseDetector
+    from pose_detector_singleton import get_pose_detector
     POSE_AVAILABLE = True
 except ImportError:
     POSE_AVAILABLE = False
@@ -60,8 +60,10 @@ class MultiViewProcessor:
         self.pose_model_size = pose_model_size
 
         if POSE_AVAILABLE:
-            print(f"🎥 初始化多視角處理器 (YOLO11{pose_model_size}-pose)...")
-            self.pose_detector = PoseDetector(model_size=pose_model_size)
+            print(f"🎥 取得多視角處理器 singleton (YOLO11{pose_model_size}-pose)...")
+            self.pose_detector = get_pose_detector(model_size=pose_model_size)
+            if self.pose_detector is None:
+                raise RuntimeError("PoseDetector 初始化失敗")
             print("✅ 多視角處理器就緒")
         else:
             raise RuntimeError("姿態檢測模組不可用，無法初始化多視角處理器")

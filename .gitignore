@@ -39,6 +39,7 @@ Thumbs.db
 
 # Claude config
 .claude/
+CLAUDE.md
 
 # Misc
 *.msi

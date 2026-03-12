@@ -100,15 +100,44 @@ except Exception as e:
     RACKET_DETECT_AVAILABLE = False
     racket_detector = None
 import uuid
+import re
+import threading
 from datetime import datetime
 import subprocess
 import traceback
+
+# ------------------------------------------------------------------
+# 執行緒安全：metadata 檔案鎖
+#   所有 load_metadata / save_metadata 呼叫必須在持有此鎖的情況下執行，
+#   以防止多個請求同時讀寫 JSON 造成資料損毀。
+# ------------------------------------------------------------------
+_metadata_lock = threading.Lock()
+
+# ------------------------------------------------------------------
+# 背景工作追蹤器
+#   以 task_id (file_id / batch_id) 為 key，記錄分析任務的即時狀態。
+#   操作此 dict 前必須持有 _task_lock。
+# ------------------------------------------------------------------
+_task_lock = threading.Lock()
+_tasks: dict = {}   # task_id -> {'status': str, 'error': str | None}
+
+# UUID v4 格式驗證正規表達式
+_UUID_RE = re.compile(
+    r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+    re.IGNORECASE
+)
 
 # =========================================================
 # 應用程式初始化
 # =========================================================
 app = Flask(__name__)
-CORS(app)
+# 允許的前端來源，透過環境變數設定，預設僅允許本機開發用的 localhost:3000
+_cors_origins = [
+    o.strip()
+    for o in os.getenv('CORS_ORIGINS', 'http://localhost:3000').split(',')
+    if o.strip()
+]
+CORS(app, origins=_cors_origins)
 
 # 獲取 app.py 所在的目錄 (.../main/smart-tennis/backend) — 已在前面定義
 BASE_DIR_MAIN = os.path.dirname(os.path.dirname(CURRENT_DIR))
@@ -195,8 +224,10 @@ def ensure_h264_mp4_safe(input_path: str):
 # 元數據管理輔助函數
 # ---------------------------------------------------------
 
-def load_metadata():
-    """從檔案載入所有影片元數據，如果檔案不存在則回傳空字典。"""
+def _load_metadata_unsafe() -> dict:
+    """
+    從檔案讀取 metadata（無鎖版，呼叫方必須自行持有 _metadata_lock）。
+    """
     if not os.path.exists(METADATA_FILE):
         return {}
     try:
@@ -205,8 +236,11 @@ def load_metadata():
     except Exception:
         return {}
 
-def save_metadata(metadata):
-    """將所有影片元數據儲存到檔案。"""
+
+def _save_metadata_unsafe(metadata: dict) -> bool:
+    """
+    將 metadata 寫入檔案（無鎖版，呼叫方必須自行持有 _metadata_lock）。
+    """
     try:
         with open(METADATA_FILE, 'w', encoding='utf-8') as f:
             json.dump(metadata, f, ensure_ascii=False, indent=4)
@@ -214,11 +248,53 @@ def save_metadata(metadata):
     except Exception as e:
         print(f"儲存元數據失敗: {e}")
         return False
+
+
+def load_metadata() -> dict:
+    """執行緒安全地讀取完整 metadata（回傳副本）。"""
+    with _metadata_lock:
+        return _load_metadata_unsafe()
+
+
+def save_metadata(metadata: dict) -> bool:
+    """執行緒安全地覆寫完整 metadata。"""
+    with _metadata_lock:
+        return _save_metadata_unsafe(metadata)
+
+
+def update_metadata(record_id: str, updates: dict) -> bool:
+    """
+    執行緒安全地原子更新單一記錄欄位。
+    在同一把鎖內完成讀取 → 修改 → 寫入，杜絕 TOCTOU race condition。
+    """
+    with _metadata_lock:
+        metadata = _load_metadata_unsafe()
+        if record_id not in metadata:
+            metadata[record_id] = {}
+        metadata[record_id].update(updates)
+        return _save_metadata_unsafe(metadata)
 # ---------------------------------------------------------
 
 def allowed_file(filename):
     return '.' in filename and \
            filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+
+def _is_valid_uuid(value: str) -> bool:
+    """驗證字串是否為合法 UUID v4 格式，防止路徑穿越攻擊。"""
+    return bool(_UUID_RE.match(value))
+
+
+def _get_task(task_id: str) -> dict:
+    """執行緒安全地讀取工作狀態，回傳副本。"""
+    with _task_lock:
+        return dict(_tasks.get(task_id, {'status': 'unknown', 'error': None}))
+
+
+def _set_task(task_id: str, status: str, error: str = None) -> None:
+    """執行緒安全地設定工作狀態。"""
+    with _task_lock:
+        _tasks[task_id] = {'status': status, 'error': error}
 
 # =========================================================
 # API 路由
@@ -245,17 +321,17 @@ def upload_video():
             
             file_path = os.path.join(app.config['UPLOAD_FOLDER'], new_filename)
             file.save(file_path)
-            
-            # --- 儲存元數據的邏輯 ---
-            metadata = load_metadata()
-            metadata[file_id] = {
-                'person_name': person_name,
-                'original_filename': filename,
-                'upload_time': datetime.now().isoformat(),
-                'status': 'uploaded' 
-            }
-            save_metadata(metadata)
-            # -----------------------------
+
+            # 原子寫入 metadata，防止多個同時上傳互相覆蓋
+            with _metadata_lock:
+                metadata = _load_metadata_unsafe()
+                metadata[file_id] = {
+                    'person_name': person_name,
+                    'original_filename': filename,
+                    'upload_time': datetime.now().isoformat(),
+                    'status': 'uploaded',
+                }
+                _save_metadata_unsafe(metadata)
             
             # 獲取影片資訊 (確保 cv2.VideoCapture 可用)
             cap = cv2.VideoCapture(file_path)
@@ -280,104 +356,140 @@ def upload_video():
         traceback.print_exc()
         return jsonify({'success': False, 'error': f'上傳失敗: {str(e)}'}), 500
 
-@app.route('/api/analyze/<file_id>', methods=['POST'])
-def analyze_video(file_id):
-    """分析影片端點 (同步執行)"""
+def _build_analysis_results(file_id: str, tracking_results: dict,
+                             shot_results: dict, speed_results: dict) -> dict:
+    """將各模組結果整合為統一的 analysis_results dict（純函數，不含 I/O）。"""
+    pose_analysis = shot_results.get('pose_analysis', {})
+    pose_available = shot_results.get('pose_available', False)
+    shots_with_pose = [s for s in shot_results.get('shots', []) if s.get('pose_score')]
+    avg_pose_score = (
+        round(sum(s['pose_score'] for s in shots_with_pose) / len(shots_with_pose), 1)
+        if shots_with_pose else 0.0
+    )
+    return {
+        'file_id': file_id,
+        'timestamp': datetime.now().isoformat(),
+        'tracking': tracking_results,
+        'shots': shot_results,
+        'speed': speed_results,
+        'summary': {
+            'total_shots': len(shot_results.get('shots', [])),
+            'forehand_count': len([s for s in shot_results.get('shots', []) if s.get('type') == 'forehand']),
+            'backhand_count': len([s for s in shot_results.get('shots', []) if s.get('type') == 'backhand']),
+            'max_speed': speed_results.get('max_speed_kmh', 0.0),
+            'avg_speed': speed_results.get('avg_speed_kmh', 0.0),
+            'stabilityScore': tracking_results.get('stability_score', 0.0),
+            'hitHeight': shot_results.get('average_hit_height', 0.0),
+            'hitAngle': shot_results.get('average_hit_angle', 0.0),
+            'initial_speed': speed_results.get('avg_initial_speed_kmh', 0.0),
+            'speed_calibration_required': speed_results.get('calibration_required', False),
+            'pose_available': pose_available,
+            'pose_score': avg_pose_score,
+            'body_rotation': pose_analysis.get('avg_body_rotation', 0.0),
+            'arm_extension': pose_analysis.get('avg_arm_extension', 0.0),
+            'knee_bend': pose_analysis.get('avg_knee_bend', 0.0),
+            'balance_score': pose_analysis.get('avg_balance_score', 0.0),
+            'dominant_side': pose_analysis.get('dominant_side', None),
+            'pose_detected_frames': pose_analysis.get('pose_detected_frames', 0),
+        },
+    }
+
+
+def _run_analysis(file_id: str, video_file: str) -> None:
+    """
+    影片分析的背景工作函數，在獨立 daemon thread 中執行。
+    完成後透過 _set_task 更新狀態，前端透過 /api/analyze-status/<file_id> 輪詢。
+    """
     try:
-        # 尋找檔案 (遍歷查找原始影片)
-        video_file = None
-        for ext in ALLOWED_EXTENSIONS:
-            potential_file = os.path.join(app.config['UPLOAD_FOLDER'], f"{file_id}.{ext}")
-            if os.path.exists(potential_file):
-                video_file = potential_file
-                break
-        
-        if not video_file:
-            return jsonify({'success': False, 'error': '找不到影片檔案'}), 404
-        
-        print(f"開始分析影片: {video_file}")
-        
-        # 1. 網球追蹤（同時輸出處理後影片）
         processed_video_path = os.path.join(app.config['OUTPUT_FOLDER'], f"{file_id}_processed.mp4")
+
         tracking_results = tennis_tracker.track_ball(video_file, output_path=processed_video_path)
-        
-        # 2. 3. 執行其他分析
         shot_results = shot_detector.detect_shots(video_file, tracking_results)
         speed_results = speed_analyzer.analyze_speed(tracking_results)
 
-        # 轉碼處理後影片為瀏覽器兼容格式
         if os.path.exists(processed_video_path):
             ensure_h264_mp4_safe(processed_video_path)
-        
-        # 🎯 整合結果
-        # 獲取姿態分析數據
-        pose_analysis = shot_results.get('pose_analysis', {})
-        pose_available = shot_results.get('pose_available', False)
 
-        # 計算平均姿態評分 (如果有的話)
-        shots_with_pose = [s for s in shot_results.get('shots', []) if s.get('pose_score')]
-        avg_pose_score = round(sum(s['pose_score'] for s in shots_with_pose) / len(shots_with_pose), 1) if shots_with_pose else 0.0
+        analysis_results = _build_analysis_results(file_id, tracking_results, shot_results, speed_results)
 
-        analysis_results = {
-             'file_id': file_id,
-             'timestamp': datetime.now().isoformat(),
-             'tracking': tracking_results,
-             'shots': shot_results,
-             'speed': speed_results,
-             'summary': {
-                 'total_shots': len(shot_results.get('shots', [])),
-                 'forehand_count': len([s for s in shot_results.get('shots', []) if s.get('type') == 'forehand']),
-                 'backhand_count': len([s for s in shot_results.get('shots', []) if s.get('type') == 'backhand']),
-                 'max_speed': speed_results.get('max_speed_kmh', 0.0),
-                 'avg_speed': speed_results.get('avg_speed_kmh', 0.0),
-
-                 'stabilityScore': tracking_results.get('stability_score', 0.0),
-                 'hitHeight': shot_results.get('average_hit_height', 0.0),
-                 'hitAngle': shot_results.get('average_hit_angle', 0.0),
-                 'initial_speed': speed_results.get('avg_initial_speed_kmh', 0.0),
-
-                 # 姿態分析數據
-                 'pose_available': pose_available,
-                 'pose_score': avg_pose_score,
-                 'body_rotation': pose_analysis.get('avg_body_rotation', 0.0),
-                 'arm_extension': pose_analysis.get('avg_arm_extension', 0.0),
-                 'knee_bend': pose_analysis.get('avg_knee_bend', 0.0),
-                 'balance_score': pose_analysis.get('avg_balance_score', 0.0),
-                 'dominant_side': pose_analysis.get('dominant_side', None),
-                 'pose_detected_frames': pose_analysis.get('pose_detected_frames', 0),
-             }
-          }
-        
-        # 保存結果
         result_file = os.path.join(app.config['OUTPUT_FOLDER'], f"{file_id}_analysis.json")
         with open(result_file, 'w', encoding='utf-8') as f:
             json.dump(analysis_results, f, ensure_ascii=False, indent=2)
-        
-        # 💡 更新元數據狀態
-        metadata = load_metadata()
-        if file_id in metadata:
-            metadata[file_id]['status'] = 'analyzed'
-            metadata[file_id]['error'] = None 
-            save_metadata(metadata)
 
-        return jsonify({'success': True, 'message': '分析完成並儲存', 'results': analysis_results})
-    
+        update_metadata(file_id, {'status': 'analyzed', 'error': None})
+        _set_task(file_id, 'completed')
+        print(f"✅ 分析完成: {file_id}")
+
     except Exception as e:
-        print(f"分析錯誤: {str(e)}")
         traceback.print_exc()
-        
-        # 💡 更新元數據狀態為 'failed'
-        metadata = load_metadata()
-        if file_id in metadata:
-            metadata[file_id]['status'] = 'failed'
-            metadata[file_id]['error'] = str(e)
-            save_metadata(metadata)
+        update_metadata(file_id, {'status': 'failed', 'error': str(e)})
+        _set_task(file_id, 'failed', str(e))
+        print(f"❌ 分析失敗: {file_id} — {e}")
 
-        return jsonify({'success': False, 'error': f'分析失敗: {str(e)}'}), 500
+
+@app.route('/api/analyze/<file_id>', methods=['POST'])
+def analyze_video(file_id):
+    """
+    啟動影片分析（非同步）。
+    立即回傳 202，分析在背景執行緒中進行。
+    前端應輪詢 /api/analyze-status/<file_id> 取得進度與結果。
+    """
+    if not _is_valid_uuid(file_id):
+        return jsonify({'success': False, 'error': '無效的檔案 ID'}), 400
+
+    # 若已在執行中則直接回傳，不重複啟動
+    task = _get_task(file_id)
+    if task['status'] == 'processing':
+        return jsonify({'success': True, 'message': '分析已在進行中', 'file_id': file_id}), 202
+
+    # 尋找影片檔案
+    video_file = None
+    for ext in ALLOWED_EXTENSIONS:
+        p = os.path.join(app.config['UPLOAD_FOLDER'], f"{file_id}.{ext}")
+        if os.path.exists(p):
+            video_file = p
+            break
+
+    if not video_file:
+        return jsonify({'success': False, 'error': '找不到影片檔案'}), 404
+
+    _set_task(file_id, 'processing')
+    update_metadata(file_id, {'status': 'analyzing', 'error': None})
+
+    thread = threading.Thread(target=_run_analysis, args=(file_id, video_file), daemon=True)
+    thread.start()
+
+    return jsonify({'success': True, 'message': '分析已開始，請輪詢狀態端點', 'file_id': file_id}), 202
+
+
+@app.route('/api/analyze-status/<file_id>', methods=['GET'])
+def get_analyze_status(file_id):
+    """
+    輪詢端點：回傳目前的分析狀態。
+    status 可能值：'processing' | 'completed' | 'failed' | 'unknown'
+    completed 時包含完整 results，failed 時包含 error 訊息。
+    """
+    if not _is_valid_uuid(file_id):
+        return jsonify({'error': '無效的 ID'}), 400
+
+    task = _get_task(file_id)
+    resp: dict = {'file_id': file_id, 'status': task['status']}
+
+    if task['status'] == 'completed':
+        result_file = os.path.join(app.config['OUTPUT_FOLDER'], f"{file_id}_analysis.json")
+        if os.path.exists(result_file):
+            with open(result_file, 'r', encoding='utf-8') as f:
+                resp['results'] = json.load(f)
+    elif task['status'] == 'failed':
+        resp['error'] = task.get('error')
+
+    return jsonify(resp)
 
 @app.route('/api/results/<file_id>', methods=['GET'])
 def get_results(file_id):
     """獲取分析結果 (用於結果頁面)"""
+    if not _is_valid_uuid(file_id):
+        return jsonify({'error': '無效的 ID'}), 400
     try:
         result_file = os.path.join(app.config['OUTPUT_FOLDER'], f"{file_id}_analysis.json")
         
@@ -535,14 +647,16 @@ def delete_video(file_id):
     """
     根據 file_id 刪除所有相關檔案和元數據記錄。
     """
-    
-    # 1. 載入並刪除元數據記錄
-    metadata = load_metadata()
-    if file_id not in metadata:
-        return jsonify({'success': False, 'error': '找不到該檔案的元數據記錄'}), 404
-        
-    original_info = metadata.pop(file_id)
-    save_metadata(metadata)
+    if not _is_valid_uuid(file_id):
+        return jsonify({'success': False, 'error': '無效的檔案 ID'}), 400
+
+    # 原子地讀取並刪除 metadata 記錄，持鎖期間完成讀寫
+    with _metadata_lock:
+        metadata = _load_metadata_unsafe()
+        if file_id not in metadata:
+            return jsonify({'success': False, 'error': '找不到該檔案的元數據記錄'}), 404
+        metadata.pop(file_id)
+        _save_metadata_unsafe(metadata)
     
     deleted_files = []
     
@@ -591,6 +705,8 @@ def delete_video(file_id):
 @app.route('/api/video/<file_id>', methods=['GET'])
 def get_original_video(file_id):
     """獲取原始影片"""
+    if not _is_valid_uuid(file_id):
+        return jsonify({'error': '無效的 ID'}), 400
     try:
         filename_with_ext = None
         for ext in ALLOWED_EXTENSIONS:
@@ -620,6 +736,8 @@ def get_original_video(file_id):
 @app.route('/api/processed-video/<file_id>', methods=['GET'])
 def get_processed_video(file_id):
     """獲取處理後的影片"""
+    if not _is_valid_uuid(file_id):
+        return jsonify({'error': '無效的 ID'}), 400
     try:
         processed_filename = f"{file_id}_processed.mp4"
         processed_file_path = os.path.join(app.config['OUTPUT_FOLDER'], processed_filename)
@@ -708,17 +826,18 @@ def upload_multiview():
                 'error': '至少需要上傳 2 個視角的影片 (建議 4 個)'
             }), 400
 
-        # 儲存元數據
-        metadata = load_metadata()
-        metadata[batch_id] = {
-            'type': '3d_multiview',
-            'person_name': person_name,
-            'views': list(video_paths.keys()),
-            'camera_configs': camera_configs,  # 每個視角的完整配置 (角度、距離、高度)
-            'upload_time': datetime.now().isoformat(),
-            'status': 'uploaded'
-        }
-        save_metadata(metadata)
+        # 原子寫入 metadata
+        with _metadata_lock:
+            metadata = _load_metadata_unsafe()
+            metadata[batch_id] = {
+                'type': '3d_multiview',
+                'person_name': person_name,
+                'views': list(video_paths.keys()),
+                'camera_configs': camera_configs,
+                'upload_time': datetime.now().isoformat(),
+                'status': 'uploaded',
+            }
+            _save_metadata_unsafe(metadata)
 
         return jsonify({
             'success': True,
@@ -734,69 +853,35 @@ def upload_multiview():
         return jsonify({'success': False, 'error': f'上傳失敗: {str(e)}'}), 500
 
 
-@app.route('/api/analyze-3d/<batch_id>', methods=['POST'])
-def analyze_3d(batch_id):
-    """
-    執行 3D 姿態重建分析
-    """
-    if not MULTIVIEW_3D_AVAILABLE:
-        return jsonify({'success': False, 'error': '3D 重建模組不可用'}), 503
-
+def _run_analysis_3d(batch_id: str, batch_info: dict) -> None:
+    """3D 多視角分析的背景工作函數。"""
     try:
-        # 獲取元數據
-        metadata = load_metadata()
-        if batch_id not in metadata:
-            return jsonify({'success': False, 'error': '找不到該批次的上傳記錄'}), 404
-
-        batch_info = metadata[batch_id]
-        if batch_info.get('type') != '3d_multiview':
-            return jsonify({'success': False, 'error': '此 ID 不是多視角上傳'}), 400
-
-        # 更新狀態
-        metadata[batch_id]['status'] = 'analyzing'
-        save_metadata(metadata)
-
-        print(f"🎬 開始 3D 分析: {batch_id}")
-
-        # 收集影片路徑
         video_paths = {}
         for view_name in batch_info.get('views', []):
             for ext in ALLOWED_EXTENSIONS:
-                potential_path = os.path.join(
-                    app.config['UPLOAD_FOLDER'],
-                    f"{batch_id}_{view_name}.{ext}"
-                )
-                if os.path.exists(potential_path):
-                    video_paths[view_name] = potential_path
+                p = os.path.join(app.config['UPLOAD_FOLDER'], f"{batch_id}_{view_name}.{ext}")
+                if os.path.exists(p):
+                    video_paths[view_name] = p
                     break
 
         if len(video_paths) < 2:
-            raise ValueError("找不到足夠的影片檔案")
+            raise ValueError("找不到足夠的影片檔案（至少需要 2 個視角）")
 
-        # 建立處理器並處理多視角
         processor = MultiViewProcessor(pose_model_size=POSE_MODEL_SIZE)
-
-        # 獲取每個視角的相機配置
         camera_configs = batch_info.get('camera_configs', {})
-
         for view_name, video_path in video_paths.items():
-            # 使用每個視角的自定義配置
             view_config = camera_configs.get(view_name, {})
             processor.add_camera(
                 view_name=view_name,
                 video_path=video_path,
-                angle_degrees=view_config.get('angle'),  # 自定義角度
-                distance=view_config.get('distance', 5.0),  # 自定義距離
-                height=view_config.get('height', 1.5)  # 自定義高度
+                angle_degrees=view_config.get('angle'),
+                distance=view_config.get('distance', 5.0),
+                height=view_config.get('height', 1.5),
             )
 
-        # 處理多視角
         multiview_result = processor.process_multiview()
-
-        # 3D 重建
         result_3d = reconstruct_3d_from_multiview(multiview_result, normalize=True)
 
-        # 整合結果
         analysis_results = {
             'batch_id': batch_id,
             'timestamp': datetime.now().isoformat(),
@@ -806,43 +891,76 @@ def analyze_3d(batch_id):
             'poses_3d': result_3d.get('poses_3d', []),
             'skeleton_connections': result_3d.get('skeleton_connections', []),
             'keypoint_names': result_3d.get('keypoint_names', []),
-            'statistics': result_3d.get('statistics', {})
+            'statistics': result_3d.get('statistics', {}),
         }
 
-        # 儲存結果
-        result_file = os.path.join(
-            app.config['OUTPUT_FOLDER'],
-            f"{batch_id}_3d_analysis.json"
-        )
+        result_file = os.path.join(app.config['OUTPUT_FOLDER'], f"{batch_id}_3d_analysis.json")
         with open(result_file, 'w', encoding='utf-8') as f:
             json.dump(analysis_results, f, ensure_ascii=False, indent=2)
 
-        # 更新元數據
-        metadata[batch_id]['status'] = 'analyzed'
-        metadata[batch_id]['statistics'] = result_3d.get('statistics', {})
-        save_metadata(metadata)
-
+        update_metadata(batch_id, {
+            'status': 'analyzed',
+            'statistics': result_3d.get('statistics', {}),
+            'error': None,
+        })
+        _set_task(batch_id, 'completed')
         print(f"✅ 3D 分析完成: {batch_id}")
 
-        return jsonify({
-            'success': True,
-            'message': '3D 分析完成',
-            'batch_id': batch_id,
-            'statistics': result_3d.get('statistics', {})
-        })
-
     except Exception as e:
-        print(f"3D 分析錯誤: {str(e)}")
         traceback.print_exc()
+        update_metadata(batch_id, {'status': 'failed', 'error': str(e)})
+        _set_task(batch_id, 'failed', str(e))
+        print(f"❌ 3D 分析失敗: {batch_id} — {e}")
 
-        # 更新元數據狀態
-        metadata = load_metadata()
-        if batch_id in metadata:
-            metadata[batch_id]['status'] = 'failed'
-            metadata[batch_id]['error'] = str(e)
-            save_metadata(metadata)
 
-        return jsonify({'success': False, 'error': f'3D 分析失敗: {str(e)}'}), 500
+@app.route('/api/analyze-3d/<batch_id>', methods=['POST'])
+def analyze_3d(batch_id):
+    """啟動 3D 姿態重建分析（非同步），立即回傳 202。"""
+    if not _is_valid_uuid(batch_id):
+        return jsonify({'success': False, 'error': '無效的 ID'}), 400
+    if not MULTIVIEW_3D_AVAILABLE:
+        return jsonify({'success': False, 'error': '3D 重建模組不可用'}), 503
+
+    task = _get_task(batch_id)
+    if task['status'] == 'processing':
+        return jsonify({'success': True, 'message': '3D 分析已在進行中', 'batch_id': batch_id}), 202
+
+    # 讀取 batch_info（持鎖，確保讀到最新）
+    with _metadata_lock:
+        metadata = _load_metadata_unsafe()
+        if batch_id not in metadata:
+            return jsonify({'success': False, 'error': '找不到該批次的上傳記錄'}), 404
+        batch_info = dict(metadata[batch_id])
+        if batch_info.get('type') != '3d_multiview':
+            return jsonify({'success': False, 'error': '此 ID 不是多視角上傳'}), 400
+        metadata[batch_id]['status'] = 'analyzing'
+        _save_metadata_unsafe(metadata)
+
+    _set_task(batch_id, 'processing')
+    thread = threading.Thread(target=_run_analysis_3d, args=(batch_id, batch_info), daemon=True)
+    thread.start()
+
+    return jsonify({'success': True, 'message': '3D 分析已開始', 'batch_id': batch_id}), 202
+
+
+@app.route('/api/analyze-3d-status/<batch_id>', methods=['GET'])
+def get_analyze_3d_status(batch_id):
+    """輪詢端點：回傳 3D 分析的即時狀態。"""
+    if not _is_valid_uuid(batch_id):
+        return jsonify({'error': '無效的 ID'}), 400
+
+    task = _get_task(batch_id)
+    resp: dict = {'batch_id': batch_id, 'status': task['status']}
+
+    if task['status'] == 'completed':
+        result_file = os.path.join(app.config['OUTPUT_FOLDER'], f"{batch_id}_3d_analysis.json")
+        if os.path.exists(result_file):
+            with open(result_file, 'r', encoding='utf-8') as f:
+                resp['results'] = json.load(f)
+    elif task['status'] == 'failed':
+        resp['error'] = task.get('error')
+
+    return jsonify(resp)
 
 
 @app.route('/api/results-3d/<batch_id>', methods=['GET'])
@@ -1124,9 +1242,11 @@ def extract_pose_from_video():
         temp_path = os.path.join(app.config['UPLOAD_FOLDER'], f"temp_poseaug_{temp_id}.{ext}")
         video_file.save(temp_path)
 
-        # 使用 pose_detector 提取 2D 姿態
-        from pose_detector import PoseDetector
-        detector = PoseDetector(model_size=POSE_MODEL_SIZE)
+        # 使用 PoseDetector 單例提取 2D 姿態
+        from pose_detector_singleton import get_pose_detector
+        detector = get_pose_detector(model_size=POSE_MODEL_SIZE)
+        if detector is None:
+            return jsonify({'success': False, 'error': '姿態檢測模組不可用'}), 503
 
         cap = None
         extracted_poses = []
@@ -1829,6 +1949,189 @@ def batch_generate_augmentations():
         print(f"批量增強錯誤: {str(e)}")
         traceback.print_exc()
         return jsonify({'success': False, 'error': f'批量增強失敗: {str(e)}'}), 500
+
+
+# =========================================================
+# 補充缺失路由
+# =========================================================
+
+@app.route('/api/health', methods=['GET'])
+def health_check():
+    """健康檢查端點，前端啟動時用於確認後端是否在線。"""
+    return jsonify({'status': 'ok', 'timestamp': datetime.now().isoformat()})
+
+
+@app.route('/api/multi-upload', methods=['POST'])
+def multi_upload():
+    """
+    批次上傳多個影片（可屬於同一球員或不同球員）。
+    每個檔案以 video_0, video_1, ... 為 key 上傳；
+    對應的球員名稱以 person_name_0, person_name_1, ... 傳入。
+    回傳 batch_id 供後續呼叫 /api/analyze-batch/<batch_id>。
+    """
+    if not request.files:
+        return jsonify({'success': False, 'error': '沒有上傳任何檔案'}), 400
+
+    batch_id = str(uuid.uuid4())
+    results = []
+
+    with _metadata_lock:
+        metadata = _load_metadata_unsafe()
+
+        index = 0
+        while True:
+            file_key = f'video_{index}'
+            if file_key not in request.files:
+                break
+
+            file = request.files[file_key]
+            person_name = request.form.get(f'person_name_{index}') \
+                          or request.form.get('person_name', '未命名球員')
+
+            if not file or not file.filename or not allowed_file(file.filename):
+                results.append({'index': index, 'success': False, 'error': '不支援的格式或空檔案'})
+                index += 1
+                continue
+
+            file_id = str(uuid.uuid4())
+            filename = secure_filename(file.filename)
+            ext = filename.rsplit('.', 1)[1].lower()
+            save_path = os.path.join(app.config['UPLOAD_FOLDER'], f"{file_id}.{ext}")
+            file.save(save_path)
+
+            metadata[file_id] = {
+                'person_name': person_name,
+                'original_filename': filename,
+                'upload_time': datetime.now().isoformat(),
+                'status': 'uploaded',
+                'batch_id': batch_id,
+            }
+            results.append({'index': index, 'success': True, 'file_id': file_id,
+                            'filename': filename, 'person_name': person_name})
+            index += 1
+
+        if not any(r['success'] for r in results):
+            return jsonify({'success': False, 'error': '所有檔案上傳失敗'}), 400
+
+        # 記錄 batch 本身
+        metadata[batch_id] = {
+            'type': 'batch',
+            'upload_time': datetime.now().isoformat(),
+            'status': 'uploaded',
+            'file_ids': [r['file_id'] for r in results if r.get('success')],
+        }
+        _save_metadata_unsafe(metadata)
+
+    return jsonify({'success': True, 'batchId': batch_id, 'results': results})
+
+
+def _run_batch_analysis(batch_id: str, file_ids: list) -> None:
+    """批次分析的背景工作函數，依序對每個 file_id 執行分析。"""
+    for file_id in file_ids:
+        # 找到影片
+        video_file = None
+        for ext in ALLOWED_EXTENSIONS:
+            p = os.path.join(app.config['UPLOAD_FOLDER'], f"{file_id}.{ext}")
+            if os.path.exists(p):
+                video_file = p
+                break
+        if not video_file:
+            update_metadata(file_id, {'status': 'failed', 'error': '找不到影片檔案'})
+            _set_task(file_id, 'failed', '找不到影片檔案')
+            continue
+        _set_task(file_id, 'processing')
+        _run_analysis(file_id, video_file)   # 複用單一影片分析 worker
+
+    # 更新 batch 本身的狀態
+    update_metadata(batch_id, {'status': 'analyzed'})
+    _set_task(batch_id, 'completed')
+    print(f"✅ 批次分析完成: {batch_id}")
+
+
+@app.route('/api/analyze-batch/<batch_id>', methods=['POST'])
+def analyze_batch(batch_id):
+    """啟動批次影片分析（非同步），立即回傳 202。"""
+    if not _is_valid_uuid(batch_id):
+        return jsonify({'success': False, 'error': '無效的 batch ID'}), 400
+
+    task = _get_task(batch_id)
+    if task['status'] == 'processing':
+        return jsonify({'success': True, 'message': '批次分析已在進行中', 'batch_id': batch_id}), 202
+
+    with _metadata_lock:
+        metadata = _load_metadata_unsafe()
+        if batch_id not in metadata:
+            return jsonify({'success': False, 'error': '找不到批次記錄'}), 404
+        batch_info = metadata[batch_id]
+        if batch_info.get('type') != 'batch':
+            return jsonify({'success': False, 'error': '此 ID 不是批次上傳'}), 400
+        file_ids = list(batch_info.get('file_ids', []))
+        metadata[batch_id]['status'] = 'analyzing'
+        _save_metadata_unsafe(metadata)
+
+    if not file_ids:
+        return jsonify({'success': False, 'error': '批次中沒有任何影片'}), 400
+
+    _set_task(batch_id, 'processing')
+    thread = threading.Thread(
+        target=_run_batch_analysis, args=(batch_id, file_ids), daemon=True
+    )
+    thread.start()
+
+    return jsonify({'success': True, 'message': '批次分析已開始', 'batch_id': batch_id}), 202
+
+
+@app.route('/api/batch-results/<batch_id>', methods=['GET'])
+def get_batch_results(batch_id):
+    """
+    取得批次分析結果。
+    回傳 batch 內每個 file_id 的分析摘要；
+    若某影片尚未完成分析，其 status 欄位會如實呈現。
+    """
+    if not _is_valid_uuid(batch_id):
+        return jsonify({'error': '無效的 ID'}), 400
+
+    with _metadata_lock:
+        metadata = _load_metadata_unsafe()
+
+    if batch_id not in metadata:
+        return jsonify({'error': '找不到批次記錄'}), 404
+
+    batch_info = metadata[batch_id]
+    file_ids = batch_info.get('file_ids', [])
+
+    individual_results = []
+    for file_id in file_ids:
+        info = metadata.get(file_id, {})
+        result_file = os.path.join(app.config['OUTPUT_FOLDER'], f"{file_id}_analysis.json")
+        entry: dict = {
+            'fileId': file_id,
+            'personName': info.get('person_name', '未知球員'),
+            'fileName': info.get('original_filename', file_id),
+            'status': info.get('status', 'unknown'),
+        }
+        if info.get('status') == 'analyzed' and os.path.exists(result_file):
+            try:
+                with open(result_file, 'r', encoding='utf-8') as f:
+                    analysis = json.load(f)
+                entry['summary'] = analysis.get('summary', {})
+                entry['speed'] = analysis.get('speed', {})
+                entry['shots'] = {
+                    k: v for k, v in analysis.get('shots', {}).items()
+                    if k != 'shots'   # 排除大型陣列，只送摘要欄位
+                }
+            except Exception:
+                entry['status'] = 'failed'
+        elif info.get('status') == 'failed':
+            entry['error'] = info.get('error')
+
+        individual_results.append(entry)
+
+    return jsonify({
+        'batchId': batch_id,
+        'personName': batch_info.get('person_name', ''),
+        'results': individual_results,
+    })
 
 
 if __name__ == '__main__':

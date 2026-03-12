@@ -179,9 +179,9 @@ class SpeedAnalyzer:
             # 使用 Savitzky-Golay 濾波器平滑
             smoothed_x = savgol_filter(x_coords, window_length, self.polynomial_order)
             smoothed_y = savgol_filter(y_coords, window_length, self.polynomial_order)
-            
+
             return list(zip(smoothed_x, smoothed_y))
-        except:
+        except Exception:
             # 如果平滑失敗，返回原始數據
             return positions
     
@@ -237,22 +237,19 @@ class SpeedAnalyzer:
         
         # --- 返回結果 ---
         max_initial_speed = max(kmh_initial_speeds) if kmh_initial_speeds else 0.0
-        avg_initial_speed = np.mean(kmh_initial_speeds) if kmh_initial_speeds else 0.0
+        avg_initial_speed = float(np.mean(kmh_initial_speeds)) if kmh_initial_speeds else 0.0
 
-        # 【最終後備機制】：如果平均初速度為0，設定一個合理的最小值 (例如 5 km/h) 避免顯示為 0.0
-        if avg_initial_speed < 1.0 and max_initial_speed < 1.0:
-            # 只有當所有計算值都極小時才應用後備
-            avg_initial_speed = 5.0 
-            max_initial_speed = 5.0
-            method = 'forced_initial_speed'
-        
-        # *** 輸出時強制保留兩位小數，確保不會被捨入為 0.0 ***
+        # 若初速度極小，如實回傳 0.0 並標記 calibration_required，
+        # 不強制填入假數值。
+        calibration_required = avg_initial_speed < 1.0 and max_initial_speed < 1.0
+
         return {
             'max_speed_kmh': round(max(filtered_kmh_speeds), 2) if filtered_kmh_speeds else 0.0,
             'avg_speed_kmh': round(np.mean(filtered_kmh_speeds), 2) if filtered_kmh_speeds else 0.0,
             'max_initial_speed_kmh': round(max_initial_speed, 2),
             'avg_initial_speed_kmh': round(avg_initial_speed, 2),
-            'calibration_method': method
+            'calibration_method': method,
+            'calibration_required': calibration_required,
         }
     
     def create_speed_distribution(self, speeds):
