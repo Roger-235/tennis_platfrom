@@ -95,6 +95,8 @@ export interface TrackingResults {
 export interface AnalysisResults {
   file_id: string;
   timestamp: string;
+  original_filename?: string;
+  person_name?: string;
   tracking: TrackingResults;
   shots: {
     shots: Shot[];
@@ -122,6 +124,10 @@ export interface AnalysisResults {
     avg_initial_speed_kmh: number;
     calibration_method: string;
     calibration_required: boolean;
+    calibration_info?: {
+      pixel_to_meter_ratio: number;
+      calibration_method: string;
+    };
     speed_distribution: SpeedDistribution[];
     trajectory_speeds: TrajectorySpeed[];
   };
@@ -179,6 +185,7 @@ export interface AnalysisBatchData {
 export const uploadVideo = async (
   file: File,
   personName: string,
+  dominantHand: 'left' | 'right' = 'right',
   onProgress?: (progress: number) => void,
 ): Promise<UploadResponse> => {
   const formData = new FormData();
@@ -186,6 +193,7 @@ export const uploadVideo = async (
   if (personName) {
     formData.append('person_name', personName);
   }
+  formData.append('dominant_hand', dominantHand);
 
   try {
     const response = await api.post('/upload', formData, {
@@ -325,6 +333,35 @@ export const getBatchResults = async (batchId: string): Promise<AnalysisBatchDat
 // ─────────────────────────────────────────────
 // URL 輔助 / 健康檢查
 // ─────────────────────────────────────────────
+
+export const getPlayerHistory = async (personName: string): Promise<AnalysisBatchData> => {
+  try {
+    const response = await api.get(`/analysis/player/${encodeURIComponent(personName)}`);
+    return response.data;
+  } catch (error: any) {
+    throw new Error(error.response?.data?.error || '獲取球員歷史失敗');
+  }
+};
+
+export const getSavedPoses = async (fileId: string): Promise<any> => {
+  const response = await api.get(`/poseaug/poses/${fileId}`);
+  return response.data;
+};
+
+export const extractPoseFromFileId = async (
+  fileId: string,
+  maxFrames = 50,
+  frameSkip = 3,
+): Promise<any> => {
+  const formData = new FormData();
+  formData.append('max_frames', String(maxFrames));
+  formData.append('frame_skip', String(frameSkip));
+  const response = await api.post(`/poseaug/extract-from-fileid/${fileId}`, formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 120000,
+  });
+  return response.data;
+};
 
 export const getVideoUrl = (fileId: string): string =>
   `${API_BASE_URL}/video/${fileId}`;

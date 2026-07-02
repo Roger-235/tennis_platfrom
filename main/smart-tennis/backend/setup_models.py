@@ -9,7 +9,7 @@ from ultralytics import YOLO
 
 def download_yolo_model():
     """下載 YOLOv8 模型"""
-    models_dir = '../models'
+    models_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'models')
     os.makedirs(models_dir, exist_ok=True)
     
     model_path = os.path.join(models_dir, 'yolov8n.pt')

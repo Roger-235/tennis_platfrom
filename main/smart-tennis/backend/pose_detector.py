@@ -9,6 +9,8 @@ import os
 import math
 from collections import deque
 
+MODELS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'models')
+
 # COCO 17 關鍵點定義
 KEYPOINT_NAMES = {
     0: 'nose',
@@ -80,8 +82,11 @@ class PoseDetector:
         """載入 YOLO11 Pose 模型"""
         try:
             import torch
-            print(f"正在載入 YOLO11 Pose 模型: {self.model_name}")
-            self.model = YOLO(self.model_name)
+            model_path = os.path.join(MODELS_DIR, self.model_name)
+            if not os.path.exists(model_path):
+                model_path = self.model_name  # fallback：讓 Ultralytics 自動下載
+            print(f"正在載入 YOLO11 Pose 模型: {model_path}")
+            self.model = YOLO(model_path)
 
             # 自動選擇設備：優先使用 CUDA GPU
             if self.device is None:

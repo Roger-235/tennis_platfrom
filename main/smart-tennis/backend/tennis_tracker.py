@@ -122,11 +122,11 @@ class TennisTracker:
             self.model = YOLO('yolov8n.pt')
 
     def detect_tennis_ball(self, frame):
-        """在單一幀中檢測網球"""
-        results = self.model(frame, verbose=False)
+        """在單一幀中檢測網球（使用 .track() 取得跨幀 ID）"""
+        results = self.model.track(frame, persist=True, verbose=False)
         detections = []
         frame_h, frame_w = frame.shape[:2]
-        max_size = frame_w * self.max_ball_ratio  # 最大允許像素尺寸
+        max_size = frame_w * self.max_ball_ratio
 
         for result in results:
             boxes = result.boxes
@@ -140,18 +140,19 @@ class TennisTracker:
                         width = x2 - x1
                         height = y2 - y1
 
-                        # 過濾過大的偵測 (黃色物體誤判)
                         if width > max_size or height > max_size:
                             continue
 
                         center_x = (x1 + x2) / 2
                         center_y = (y1 + y2) / 2
+                        track_id = int(box.id[0]) if box.id is not None else None
 
                         detections.append({
                             'center': (center_x, center_y),
                             'bbox': (x1, y1, x2, y2),
                             'confidence': confidence,
-                            'size': (width, height)
+                            'size': (width, height),
+                            'track_id': track_id,
                         })
 
         return detections
@@ -194,6 +195,10 @@ class TennisTracker:
 
         frame_count = 0
         ball_tracks = defaultdict(list)
+        # track_id → 最近 N 幀的中心點，用來判斷是否靜止
+        _track_history: dict = defaultdict(list)
+        _STAT_FRAMES = 6   # 觀察幾幀
+        _STAT_THRESH = 6   # px：整段歷史位移低於此 → 靜止
 
         print(f"處理 {total_frames} 幀...")
         if self.use_pose:
@@ -204,8 +209,27 @@ class TennisTracker:
             if not ret:
                 break
 
-            # 檢測網球
+            # 檢測網球（使用 .track() 取得跨幀 ID）
             detections = self.detect_tennis_ball(frame)
+
+            # Track ID 速度過濾：同一顆球連續 _STAT_FRAMES 幀位移 < _STAT_THRESH px → 靜止，丟棄
+            live_detections = []
+            for det in detections:
+                tid = det.get('track_id')
+                cx, cy = det['center']
+                if tid is not None:
+                    hist = _track_history[tid]
+                    hist.append((cx, cy))
+                    if len(hist) > _STAT_FRAMES:
+                        hist.pop(0)
+                    if len(hist) >= _STAT_FRAMES:
+                        xs = [p[0] for p in hist]
+                        ys = [p[1] for p in hist]
+                        if (max(xs) - min(xs) < _STAT_THRESH
+                                and max(ys) - min(ys) < _STAT_THRESH):
+                            continue   # 靜止 → 過濾
+                live_detections.append(det)
+            detections = live_detections
 
             frame_data = {
                 'frame_number': frame_count,
@@ -250,6 +274,14 @@ class TennisTracker:
         if out:
             out.release()
 
+        # 事後過濾靜止球：± 15 幀窗口內位移 < 8px 的偵測視為落地靜止球，清空該幀 detections。
+        # 注意：輸出影片已寫入，此過濾僅影響回傳的 ball_positions 資料。
+        self._filter_stationary_balls(tracking_results['ball_positions'])
+
+        # 軌跡內插：前後有偵測、中間缺失 ≤ 8 幀時用線性內插補位置。
+        # 改善因運動模糊、遮擋造成的短暫偵測缺失，提升 ball_confirmed 命中率。
+        self._interpolate_trajectory(tracking_results['ball_positions'])
+
         # 分析軌跡
         tracking_results['trajectories'] = self.analyze_trajectories(tracking_results['ball_positions'])
 
@@ -264,6 +296,93 @@ class TennisTracker:
         print(f"計算穩定度分數: {stability_score:.2f}/100")
 
         return tracking_results
+
+    def _interpolate_trajectory(self, ball_positions, max_gap=8):
+        """
+        對 ball_positions 中的短暫缺失幀進行線性內插。
+        只在前後兩個真實偵測之間的缺口 ≤ max_gap 幀時才補，
+        避免在長時間缺失（球真的不見）的情況下亂補。
+        內插的偵測會標記 interpolated=True，信心值設為 0.5。
+        """
+        # 建立 frame_number → index 的對應
+        frame_to_idx = {fd['frame_number']: i for i, fd in enumerate(ball_positions)}
+
+        # 收集有偵測的幀（按順序）
+        detected_frames = sorted(
+            fd['frame_number']
+            for fd in ball_positions
+            if fd.get('detections')
+        )
+        if len(detected_frames) < 2:
+            return
+
+        interpolated = 0
+        for i in range(len(detected_frames) - 1):
+            f_a = detected_frames[i]
+            f_b = detected_frames[i + 1]
+            gap = f_b - f_a - 1          # 中間缺失的幀數
+            if gap <= 0 or gap > max_gap:
+                continue
+
+            pos_a = ball_positions[frame_to_idx[f_a]]['detections'][0]['center']
+            pos_b = ball_positions[frame_to_idx[f_b]]['detections'][0]['center']
+            size_a = ball_positions[frame_to_idx[f_a]]['detections'][0].get('size', (10, 10))
+
+            for step in range(1, gap + 1):
+                t = step / (gap + 1)
+                ix = pos_a[0] + t * (pos_b[0] - pos_a[0])
+                iy = pos_a[1] + t * (pos_b[1] - pos_a[1])
+                fill_frame = f_a + step
+                if fill_frame not in frame_to_idx:
+                    continue
+                fd = ball_positions[frame_to_idx[fill_frame]]
+                if not fd.get('detections'):   # 只補空幀，不覆蓋真實偵測
+                    fd['detections'] = [{
+                        'center': (ix, iy),
+                        'bbox': (ix - size_a[0]/2, iy - size_a[1]/2,
+                                 ix + size_a[0]/2, iy + size_a[1]/2),
+                        'confidence': 0.5,
+                        'size': size_a,
+                        'interpolated': True,
+                    }]
+                    interpolated += 1
+
+        if interpolated:
+            print(f"[Tracker] 軌跡內插補幀: {interpolated} 幀")
+
+    def _filter_stationary_balls(self, ball_positions, window=15, threshold=8):
+        """
+        清除 ball_positions 中靜止球的偵測結果。
+        對每個有偵測的幀，檢查前後 window 幀內球的位移是否 < threshold px；
+        若幾乎不動（落地靜止），則清空該幀的 detections。
+        """
+        detected = [
+            (fd['frame_number'], fd['detections'][0]['center'])
+            for fd in ball_positions
+            if fd.get('detections')
+        ]
+        if len(detected) < 10:
+            return
+
+        positions = {f: pos for f, pos in detected}
+        frame_nums = sorted(positions.keys())
+        stationary = set()
+
+        for f, (cx, cy) in positions.items():
+            nbrs = [positions[ff]
+                    for ff in frame_nums
+                    if 0 < abs(ff - f) <= window]
+            if len(nbrs) >= 5:
+                xs = [cx] + [n[0] for n in nbrs]
+                ys = [cy] + [n[1] for n in nbrs]
+                if max(xs) - min(xs) < threshold and max(ys) - min(ys) < threshold:
+                    stationary.add(f)
+
+        if stationary:
+            for fd in ball_positions:
+                if fd['frame_number'] in stationary:
+                    fd['detections'] = []
+            print(f"[Tracker] 事後排除靜止球: {len(stationary)} 幀")
 
     def draw_detections(self, frame, detections, frame_number):
         """在幀上繪製檢測結果"""

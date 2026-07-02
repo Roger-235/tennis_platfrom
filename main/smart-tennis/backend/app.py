@@ -11,15 +11,6 @@ from tennis_tracker import TennisTracker
 from shot_detector import ShotDetector
 from speed_analyzer import SpeedAnalyzer
 
-# 3D 重建模組 (可選)
-try:
-    from multiview_processor import MultiViewProcessor, create_default_camera_setup
-    from pose_3d_reconstructor import Pose3DReconstructor, reconstruct_3d_from_multiview
-    MULTIVIEW_3D_AVAILABLE = True
-except ImportError as e:
-    print(f"⚠️ 3D 重建模組不可用: {e}")
-    MULTIVIEW_3D_AVAILABLE = False
-
 # PoseAug 姿態增強模組 (可選)
 try:
     from pose_augmentor import (
@@ -34,6 +25,32 @@ except ImportError as e:
 
 # 預先定義路徑常數 (供後續模組載入使用)
 CURRENT_DIR = os.path.abspath(os.path.dirname(__file__))
+
+# VideoPose3D 2D→3D 提升模組
+try:
+    from videopose3d_lifter import VideoPose3DLifter
+    videopose3d_lifter = VideoPose3DLifter()
+    VIDEOPOSE3D_AVAILABLE = True
+
+    # 嘗試載入預訓練權重 (優先 poseaug 版本)
+    CHECKPOINT_BASE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(CURRENT_DIR))), 'checkpoint')
+    VIDEOPOSE3D_WEIGHT_PATHS = [
+        os.path.join(CHECKPOINT_BASE, 'poseaug', 'videopose', 'gt', 'poseaug', 'ckpt_best_dhp_p1.pth.tar'),
+        os.path.join(CHECKPOINT_BASE, 'pretrain_baseline', 'videopose', 'gt', 'pretrain', 'ckpt_best.pth.tar'),
+    ]
+    vp3d_loaded = False
+    for wp in VIDEOPOSE3D_WEIGHT_PATHS:
+        if os.path.exists(wp):
+            if videopose3d_lifter.load_weights(wp):
+                vp3d_loaded = True
+                break
+    if not vp3d_loaded:
+        print(f"   VideoPose3D: 未找到權重檔案，搜尋路徑: {CHECKPOINT_BASE}")
+        print(f"   將使用啟發式深度估計作為 fallback")
+except Exception as e:
+    print(f"⚠️ VideoPose3D 模組不可用: {e}")
+    VIDEOPOSE3D_AVAILABLE = False
+    videopose3d_lifter = None
 
 # PoseAug GAN 模組 (原始論文的 GAN 增強)
 try:
@@ -60,36 +77,11 @@ except Exception as e:
     poseaug_gan = None
 
 # VideoPose3D 2D→3D 提升模組
-try:
-    from videopose3d_lifter import VideoPose3DLifter
-    videopose3d_lifter = VideoPose3DLifter()
-    VIDEOPOSE3D_AVAILABLE = True
-
-    # 嘗試載入預訓練權重 (優先 poseaug 版本)
-    CHECKPOINT_BASE = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(CURRENT_DIR))), 'checkpoint')
-    VIDEOPOSE3D_WEIGHT_PATHS = [
-        os.path.join(CHECKPOINT_BASE, 'poseaug', 'videopose', 'gt', 'poseaug', 'ckpt_best_dhp_p1.pth.tar'),
-        os.path.join(CHECKPOINT_BASE, 'pretrain_baseline', 'videopose', 'gt', 'pretrain', 'ckpt_best.pth.tar'),
-    ]
-    vp3d_loaded = False
-    for wp in VIDEOPOSE3D_WEIGHT_PATHS:
-        if os.path.exists(wp):
-            if videopose3d_lifter.load_weights(wp):
-                vp3d_loaded = True
-                break
-    if not vp3d_loaded:
-        print(f"   VideoPose3D: 未找到權重檔案，搜尋路徑: {CHECKPOINT_BASE}")
-        print(f"   將使用舊版啟發式深度估計作為 fallback")
-
-except Exception as e:
-    print(f"⚠️ VideoPose3D 模組不可用: {e}")
-    VIDEOPOSE3D_AVAILABLE = False
-    videopose3d_lifter = None
 
 # YOLO 網球拍偵測模組
 try:
     from racket_detector import RacketDetector, compute_racket_3d_from_detection
-    _racket_model = os.path.join(os.path.dirname(CURRENT_DIR), 'models', 'yolov8n.pt')
+    _racket_model = os.path.join(os.path.dirname(os.path.dirname(CURRENT_DIR)), 'models', 'yolov8n.pt')
     if not os.path.exists(_racket_model):
         _racket_model = 'yolov8n.pt'
     racket_detector = RacketDetector(model_path=_racket_model)
@@ -101,6 +93,7 @@ except Exception as e:
     racket_detector = None
 import uuid
 import re
+import math
 import threading
 from datetime import datetime
 import subprocess
@@ -151,7 +144,7 @@ ALLOWED_EXTENSIONS = {'mp4', 'avi', 'mov', 'mkv'}
 
 app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
 app.config['OUTPUT_FOLDER'] = OUTPUT_FOLDER
-app.config['MAX_CONTENT_LENGTH'] = 100 * 1024 * 1024 # 100MB 限制
+app.config['MAX_CONTENT_LENGTH'] = 500 * 1024 * 1024 # 500MB 限制
 
 # 確保資料夾存在
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
@@ -395,6 +388,210 @@ def _build_analysis_results(file_id: str, tracking_results: dict,
     }
 
 
+class OneEuroFilter:
+    """
+    1€ 濾波器 (Casiez et al. 2012)
+    標準解法用於降低姿態估計的時序抖動：低速時強平滑，高速時快速響應。
+    MediaPipe 的 pose 平滑器也是用這個。
+    """
+    def __init__(self, min_cutoff=1.0, beta=0.05, d_cutoff=1.0):
+        self.min_cutoff = float(min_cutoff)
+        self.beta = float(beta)
+        self.d_cutoff = float(d_cutoff)
+        self.x_prev = None
+        self.dx_prev = None
+        self.t_prev = None
+
+    @staticmethod
+    def _alpha(te, cutoff):
+        r = 2.0 * math.pi * cutoff * te
+        return r / (r + 1.0)
+
+    def __call__(self, x, t):
+        x = np.asarray(x, dtype=np.float32)
+        if self.x_prev is None:
+            self.x_prev = x.copy()
+            self.dx_prev = np.zeros_like(x)
+            self.t_prev = t
+            return x
+        te = max(t - self.t_prev, 1e-6)
+        dx = (x - self.x_prev) / te
+        a_d = self._alpha(te, self.d_cutoff)
+        edx = a_d * dx + (1.0 - a_d) * self.dx_prev
+        cutoff = self.min_cutoff + self.beta * np.abs(edx)
+        a = self._alpha(te, cutoff)
+        x_hat = a * x + (1.0 - a) * self.x_prev
+        self.x_prev = x_hat
+        self.dx_prev = edx
+        self.t_prev = t
+        return x_hat
+
+
+def _smooth_pose_sequence(poses_list):
+    """
+    對一連串 pose_3d 做 One Euro Filter 平滑。
+    poses_list: list of dict，每個含 'pose_3d' (17x3) 和 'timestamp'
+    就地修改 pose_3d
+    """
+    if len(poses_list) < 2:
+        return
+    # 對每個關節（x,y,z 合併成 51 維向量）獨立一個濾波器
+    # 但 OneEuroFilter 可以直接吃 array，所以一個 filter 就夠
+    filt = OneEuroFilter(min_cutoff=1.0, beta=0.05, d_cutoff=1.0)
+    for ep in poses_list:
+        p3d = np.array(ep['pose_3d'], dtype=np.float32)  # (17,3)
+        smoothed = filt(p3d.flatten(), ep['timestamp'])
+        ep['pose_3d'] = smoothed.reshape(17, 3).tolist()
+
+
+def _extract_and_save_poses(file_id: str, video_file: str, max_frames: int = None, frame_skip: int = None) -> None:
+    """從影片提取 3D 姿態並儲存到 {file_id}_poses.json，供前端直接載入。
+
+    預設會覆蓋整部影片：
+    - frame_skip 依 fps 動態決定，目標約 10 個取樣/秒（30fps→skip3, 60fps→skip6, 120fps→skip12）
+    - max_frames 設為總幀數/frame_skip，實際上不做額外裁切
+    """
+    from pose_detector_singleton import get_pose_detector
+    detector = get_pose_detector(model_size=POSE_MODEL_SIZE)
+    if detector is None:
+        return
+
+    cap = cv2.VideoCapture(video_file)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+    if frame_skip is None:
+        frame_skip = max(1, round(fps / 10))    # 約 10 個取樣/秒
+    if max_frames is None:
+        max_frames = max(1, total_frames // frame_skip + 1)
+
+    extracted_poses = []
+    frame_count = 0
+    processed_count = 0
+
+    try:
+        while cap.isOpened() and processed_count < max_frames:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            if frame_count % frame_skip == 0:
+                poses = detector.detect_pose(frame)
+                if poses and len(poses) > 0:
+                    kpts_raw = poses[0].get('keypoints_raw')
+                    if kpts_raw is not None:
+                        pose_2d = np.array(kpts_raw)[:, :2]
+                        confidence = np.array(kpts_raw)[:, 2] if kpts_raw.shape[1] > 2 else np.ones(17)
+                        h, w = frame.shape[:2]
+                        if VIDEOPOSE3D_AVAILABLE and videopose3d_lifter and videopose3d_lifter.weights_loaded:
+                            pose_3d = videopose3d_lifter.lift(pose_2d, frame_width=w, frame_height=h, confidence=confidence)
+                            lifting_method = 'VideoPose3D'
+                        else:
+                            pose_3d = estimate_3d_from_2d(pose_2d, confidence, frame.shape)
+                            lifting_method = 'heuristic'
+
+                        hand_info = None
+                        if RACKET_DETECT_AVAILABLE and racket_detector:
+                            try:
+                                racket_data = racket_detector.detect(frame)
+                                if racket_data:
+                                    rc = np.array(racket_data['center_2d'])
+                                    dist_r = np.linalg.norm(rc - pose_2d[10])
+                                    dist_l = np.linalg.norm(rc - pose_2d[9])
+                                    matched = 'right' if dist_r < dist_l else 'left'
+                                    w3d = pose_3d[10] if matched == 'right' else pose_3d[9]
+                                    e3d = pose_3d[8] if matched == 'right' else pose_3d[7]
+                                    w2d = pose_2d[10] if matched == 'right' else pose_2d[9]
+                                    vectors_3d = compute_racket_3d_from_detection(
+                                        racket_data, w2d, w3d, e3d, w, h, 0.002
+                                    )
+                                    hand_info = {
+                                        'matched_hand': matched,
+                                        'racket_dir_3d': vectors_3d['racket_dir_3d'],
+                                        'palm_normal_3d': vectors_3d['palm_normal_3d'],
+                                        'racket_bbox': racket_data['bbox'],
+                                        'racket_conf': racket_data['confidence'],
+                                    }
+                            except Exception:
+                                pass
+
+                        ball_info = None
+                        try:
+                            ball_detections = tennis_tracker.detect_tennis_ball(frame)
+                            if ball_detections:
+                                best_ball = max(ball_detections, key=lambda d: d['confidence'])
+                                ball_info = {
+                                    'center_2d': list(best_ball['center']),
+                                    'bbox': list(best_ball['bbox']),
+                                    'confidence': best_ball['confidence'],
+                                    'size': list(best_ball['size']),
+                                }
+                        except Exception:
+                            pass
+
+                        extracted_poses.append({
+                            'frame_number': frame_count,
+                            'timestamp': frame_count / fps,
+                            'pose_2d': pose_2d.tolist(),
+                            'pose_3d': pose_3d.tolist(),
+                            'confidence': confidence.tolist(),
+                            'lifting_method': lifting_method,
+                            'hand_info': hand_info,
+                            'ball_info': ball_info,
+                        })
+                processed_count += 1
+            frame_count += 1
+    finally:
+        cap.release()
+
+    if not extracted_poses:
+        return
+
+    # 全局軌跡計算
+    pelvis_2d_list = [(np.array(ep['pose_2d'])[11] + np.array(ep['pose_2d'])[12]) / 2.0
+                      for ep in extracted_poses]
+    p2d_ref = np.array(extracted_poses[0]['pose_2d'])
+    p3d_ref = np.array(extracted_poses[0]['pose_3d'])
+    torso_2d = np.linalg.norm((p2d_ref[5] + p2d_ref[6]) / 2 - (p2d_ref[11] + p2d_ref[12]) / 2)
+    torso_3d = np.linalg.norm((p3d_ref[5] + p3d_ref[6]) / 2 - (p3d_ref[11] + p3d_ref[12]) / 2)
+    scale = torso_3d / torso_2d if torso_2d > 10 else 0.002
+
+    for ep in extracted_poses:
+        p3d = np.array(ep['pose_3d'])
+        p3d[:, 1] -= p3d[:, 1].min()
+        ep['pose_3d'] = p3d.tolist()
+
+    ref = pelvis_2d_list[0]
+    for i, ep in enumerate(extracted_poses):
+        dx = pelvis_2d_list[i] - ref
+        ep['root_position'] = [float(-dx[0] * scale), 0.0, float(-dx[1] * scale)]
+        if ep.get('ball_info'):
+            bc = np.array(ep['ball_info']['center_2d'])
+            p2d = np.array(ep['pose_2d'])
+            ankle_y = max(p2d[15][1], p2d[16][1])
+            ep['ball_info']['position_3d'] = [
+                float(-(bc[0] - ref[0]) * scale),
+                float(max(0.0, (ankle_y - bc[1]) * scale)),
+                float(-(bc[1] - ref[1]) * scale),
+            ]
+
+    # 時序平滑：用 One Euro Filter 降低 VideoPose3D 單幀模型的抖動
+    _smooth_pose_sequence(extracted_poses)
+
+    poses_file = os.path.join(app.config['OUTPUT_FOLDER'], f"{file_id}_poses.json")
+    methods_used = {p.get('lifting_method', 'heuristic') for p in extracted_poses}
+    payload = {
+        'file_id': file_id,
+        'video_info': {'fps': fps, 'total_frames': total_frames, 'extracted_frames': len(extracted_poses)},
+        'lifting_method': methods_used.pop() if len(methods_used) == 1 else 'mixed',
+        'poses': extracted_poses,
+        'keypoint_names': KEYPOINT_NAMES if POSEAUG_AVAILABLE else [],
+        'skeleton_bones': SKELETON_BONES if POSEAUG_AVAILABLE else [],
+    }
+    with open(poses_file, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, ensure_ascii=False)
+    print(f"🦴 姿態已儲存: {len(extracted_poses)} 幀 → {poses_file}")
+
+
 def _run_analysis(file_id: str, video_file: str) -> None:
     """
     影片分析的背景工作函數，在獨立 daemon thread 中執行。
@@ -415,6 +612,13 @@ def _run_analysis(file_id: str, video_file: str) -> None:
         result_file = os.path.join(app.config['OUTPUT_FOLDER'], f"{file_id}_analysis.json")
         with open(result_file, 'w', encoding='utf-8') as f:
             json.dump(analysis_results, f, ensure_ascii=False, indent=2)
+
+        # ── 順帶提取 3D 姿態（存成 {file_id}_poses.json）──
+        if POSEAUG_AVAILABLE:
+            try:
+                _extract_and_save_poses(file_id, video_file)
+            except Exception as pose_err:
+                print(f"⚠️ 姿態提取失敗（不影響主分析）: {pose_err}")
 
         update_metadata(file_id, {'status': 'analyzed', 'error': None})
         _set_task(file_id, 'completed')
@@ -499,6 +703,14 @@ def get_results(file_id):
         with open(result_file, 'r', encoding='utf-8') as f:
             results = json.load(f)
         
+        # Enrich with metadata fields if missing
+        metadata = load_metadata()
+        record = metadata.get(file_id, {})
+        if 'original_filename' not in results and 'original_filename' in record:
+            results['original_filename'] = record['original_filename']
+        if 'person_name' not in results and 'person_name' in record:
+            results['person_name'] = record['person_name']
+
         return jsonify(results)
     
     except Exception as e:
@@ -763,275 +975,6 @@ def get_processed_video(file_id):
 # 🎯 3D 姿態重建 API 路由
 # ------------------------------------------------------------
 
-@app.route('/api/upload-multiview', methods=['POST'])
-def upload_multiview():
-    """
-    上傳多視角影片用於 3D 重建
-    需要上傳多個影片檔案，每個視角一個
-    """
-    if not MULTIVIEW_3D_AVAILABLE:
-        return jsonify({'success': False, 'error': '3D 重建模組不可用'}), 503
-
-    try:
-        # 檢查是否有檔案上傳
-        if not request.files:
-            return jsonify({'success': False, 'error': '沒有上傳任何檔案'}), 400
-
-        # 獲取球員名稱
-        person_name = request.form.get('person_name', '未命名球員')
-
-        # 獲取每個視角的相機配置 (角度、距離、高度)
-        camera_configs_str = request.form.get('camera_configs', '{}')
-        try:
-            camera_configs = json.loads(camera_configs_str)
-        except json.JSONDecodeError:
-            camera_configs = {}
-
-        # 預設配置
-        default_configs = {
-            'front': {'angle': 0, 'distance': 5.0, 'height': 1.5},
-            'right': {'angle': 90, 'distance': 5.0, 'height': 1.5},
-            'back': {'angle': 180, 'distance': 5.0, 'height': 1.5},
-            'left': {'angle': 270, 'distance': 5.0, 'height': 1.5},
-        }
-
-        # 合併自定義配置與預設配置
-        for view_name in default_configs:
-            if view_name not in camera_configs:
-                camera_configs[view_name] = default_configs[view_name]
-
-        # 生成唯一 ID
-        batch_id = str(uuid.uuid4())
-
-        # 儲存影片並收集路徑
-        video_paths = {}
-        view_names = ['front', 'right', 'back', 'left']
-
-        for view_name in view_names:
-            file_key = f'video_{view_name}'
-            if file_key in request.files:
-                file = request.files[file_key]
-                if file and file.filename and allowed_file(file.filename):
-                    filename = secure_filename(file.filename)
-                    ext = filename.rsplit('.', 1)[1].lower()
-                    save_filename = f"{batch_id}_{view_name}.{ext}"
-                    save_path = os.path.join(app.config['UPLOAD_FOLDER'], save_filename)
-                    file.save(save_path)
-                    video_paths[view_name] = save_path
-                    print(f"📷 已儲存 {view_name} 視角: {save_filename}")
-
-        if len(video_paths) < 2:
-            return jsonify({
-                'success': False,
-                'error': '至少需要上傳 2 個視角的影片 (建議 4 個)'
-            }), 400
-
-        # 原子寫入 metadata
-        with _metadata_lock:
-            metadata = _load_metadata_unsafe()
-            metadata[batch_id] = {
-                'type': '3d_multiview',
-                'person_name': person_name,
-                'views': list(video_paths.keys()),
-                'camera_configs': camera_configs,
-                'upload_time': datetime.now().isoformat(),
-                'status': 'uploaded',
-            }
-            _save_metadata_unsafe(metadata)
-
-        return jsonify({
-            'success': True,
-            'batch_id': batch_id,
-            'views_uploaded': list(video_paths.keys()),
-            'num_views': len(video_paths),
-            'person_name': person_name
-        })
-
-    except Exception as e:
-        print(f"多視角上傳錯誤: {str(e)}")
-        traceback.print_exc()
-        return jsonify({'success': False, 'error': f'上傳失敗: {str(e)}'}), 500
-
-
-def _run_analysis_3d(batch_id: str, batch_info: dict) -> None:
-    """3D 多視角分析的背景工作函數。"""
-    try:
-        video_paths = {}
-        for view_name in batch_info.get('views', []):
-            for ext in ALLOWED_EXTENSIONS:
-                p = os.path.join(app.config['UPLOAD_FOLDER'], f"{batch_id}_{view_name}.{ext}")
-                if os.path.exists(p):
-                    video_paths[view_name] = p
-                    break
-
-        if len(video_paths) < 2:
-            raise ValueError("找不到足夠的影片檔案（至少需要 2 個視角）")
-
-        processor = MultiViewProcessor(pose_model_size=POSE_MODEL_SIZE)
-        camera_configs = batch_info.get('camera_configs', {})
-        for view_name, video_path in video_paths.items():
-            view_config = camera_configs.get(view_name, {})
-            processor.add_camera(
-                view_name=view_name,
-                video_path=video_path,
-                angle_degrees=view_config.get('angle'),
-                distance=view_config.get('distance', 5.0),
-                height=view_config.get('height', 1.5),
-            )
-
-        multiview_result = processor.process_multiview()
-        result_3d = reconstruct_3d_from_multiview(multiview_result, normalize=True)
-
-        analysis_results = {
-            'batch_id': batch_id,
-            'timestamp': datetime.now().isoformat(),
-            'type': '3d_reconstruction',
-            'video_info': result_3d.get('video_info', {}),
-            'camera_configs': result_3d.get('camera_configs', []),
-            'poses_3d': result_3d.get('poses_3d', []),
-            'skeleton_connections': result_3d.get('skeleton_connections', []),
-            'keypoint_names': result_3d.get('keypoint_names', []),
-            'statistics': result_3d.get('statistics', {}),
-        }
-
-        result_file = os.path.join(app.config['OUTPUT_FOLDER'], f"{batch_id}_3d_analysis.json")
-        with open(result_file, 'w', encoding='utf-8') as f:
-            json.dump(analysis_results, f, ensure_ascii=False, indent=2)
-
-        update_metadata(batch_id, {
-            'status': 'analyzed',
-            'statistics': result_3d.get('statistics', {}),
-            'error': None,
-        })
-        _set_task(batch_id, 'completed')
-        print(f"✅ 3D 分析完成: {batch_id}")
-
-    except Exception as e:
-        traceback.print_exc()
-        update_metadata(batch_id, {'status': 'failed', 'error': str(e)})
-        _set_task(batch_id, 'failed', str(e))
-        print(f"❌ 3D 分析失敗: {batch_id} — {e}")
-
-
-@app.route('/api/analyze-3d/<batch_id>', methods=['POST'])
-def analyze_3d(batch_id):
-    """啟動 3D 姿態重建分析（非同步），立即回傳 202。"""
-    if not _is_valid_uuid(batch_id):
-        return jsonify({'success': False, 'error': '無效的 ID'}), 400
-    if not MULTIVIEW_3D_AVAILABLE:
-        return jsonify({'success': False, 'error': '3D 重建模組不可用'}), 503
-
-    task = _get_task(batch_id)
-    if task['status'] == 'processing':
-        return jsonify({'success': True, 'message': '3D 分析已在進行中', 'batch_id': batch_id}), 202
-
-    # 讀取 batch_info（持鎖，確保讀到最新）
-    with _metadata_lock:
-        metadata = _load_metadata_unsafe()
-        if batch_id not in metadata:
-            return jsonify({'success': False, 'error': '找不到該批次的上傳記錄'}), 404
-        batch_info = dict(metadata[batch_id])
-        if batch_info.get('type') != '3d_multiview':
-            return jsonify({'success': False, 'error': '此 ID 不是多視角上傳'}), 400
-        metadata[batch_id]['status'] = 'analyzing'
-        _save_metadata_unsafe(metadata)
-
-    _set_task(batch_id, 'processing')
-    thread = threading.Thread(target=_run_analysis_3d, args=(batch_id, batch_info), daemon=True)
-    thread.start()
-
-    return jsonify({'success': True, 'message': '3D 分析已開始', 'batch_id': batch_id}), 202
-
-
-@app.route('/api/analyze-3d-status/<batch_id>', methods=['GET'])
-def get_analyze_3d_status(batch_id):
-    """輪詢端點：回傳 3D 分析的即時狀態。"""
-    if not _is_valid_uuid(batch_id):
-        return jsonify({'error': '無效的 ID'}), 400
-
-    task = _get_task(batch_id)
-    resp: dict = {'batch_id': batch_id, 'status': task['status']}
-
-    if task['status'] == 'completed':
-        result_file = os.path.join(app.config['OUTPUT_FOLDER'], f"{batch_id}_3d_analysis.json")
-        if os.path.exists(result_file):
-            with open(result_file, 'r', encoding='utf-8') as f:
-                resp['results'] = json.load(f)
-    elif task['status'] == 'failed':
-        resp['error'] = task.get('error')
-
-    return jsonify(resp)
-
-
-@app.route('/api/results-3d/<batch_id>', methods=['GET'])
-def get_3d_results(batch_id):
-    """獲取 3D 分析結果"""
-    try:
-        result_file = os.path.join(
-            app.config['OUTPUT_FOLDER'],
-            f"{batch_id}_3d_analysis.json"
-        )
-
-        if not os.path.exists(result_file):
-            return jsonify({'error': '找不到 3D 分析結果'}), 404
-
-        with open(result_file, 'r', encoding='utf-8') as f:
-            results = json.load(f)
-
-        return jsonify(results)
-
-    except Exception as e:
-        print(f"讀取 3D 結果失敗: {str(e)}")
-        return jsonify({'error': f'讀取結果失敗: {str(e)}'}), 500
-
-
-@app.route('/api/3d-status', methods=['GET'])
-def get_3d_status():
-    """檢查 3D 重建功能狀態"""
-    return jsonify({
-        'available': MULTIVIEW_3D_AVAILABLE,
-        'pose_model_size': POSE_MODEL_SIZE if MULTIVIEW_3D_AVAILABLE else None,
-        'message': '3D 重建功能可用' if MULTIVIEW_3D_AVAILABLE else '3D 重建模組未載入'
-    })
-
-
-@app.route('/api/3d-analyses', methods=['GET'])
-def list_3d_analyses():
-    """列出所有 3D 分析記錄"""
-    try:
-        metadata = load_metadata()
-        analyses = []
-
-        for batch_id, info in metadata.items():
-            # 只返回 3D 多視角類型的記錄
-            if info.get('type') == '3d_multiview':
-                analyses.append({
-                    'batch_id': batch_id,
-                    'person_name': info.get('person_name', '未知'),
-                    'views': info.get('views', []),
-                    'upload_time': info.get('upload_time', ''),
-                    'status': info.get('status', 'unknown'),
-                    'statistics': info.get('statistics', {})
-                })
-
-        # 按上傳時間排序（最新在前）
-        analyses.sort(key=lambda x: x.get('upload_time', ''), reverse=True)
-
-        return jsonify({
-            'success': True,
-            'analyses': analyses,
-            'total': len(analyses)
-        })
-
-    except Exception as e:
-        print(f"列出 3D 分析記錄失敗: {str(e)}")
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-
-# ------------------------------------------------------------
-# 🎯 PoseAug 姿態增強 API 路由
-# ------------------------------------------------------------
-
 @app.route('/api/poseaug-status', methods=['GET'])
 def get_poseaug_status():
     """檢查 PoseAug 功能狀態"""
@@ -1043,8 +986,8 @@ def get_poseaug_status():
         'skeleton_bones': SKELETON_BONES if POSEAUG_AVAILABLE else [],
         'gan_available': POSEAUG_GAN_AVAILABLE,
         'gan_status': gan_status,
-        'videopose3d_available': VIDEOPOSE3D_AVAILABLE and videopose3d_lifter is not None and videopose3d_lifter.weights_loaded,
-        'videopose3d_status': videopose3d_lifter.get_status() if VIDEOPOSE3D_AVAILABLE and videopose3d_lifter else {'available': False},
+        'videopose3d_available': False,
+        'videopose3d_status': {'available': False},
     })
 
 
@@ -1281,12 +1224,8 @@ def extract_pose_from_video():
 
                             # 估計 3D 座標
                             h, w = frame.shape[:2]
-                            if VIDEOPOSE3D_AVAILABLE and videopose3d_lifter and videopose3d_lifter.weights_loaded:
-                                pose_3d = videopose3d_lifter.lift(pose_2d, frame_width=w, frame_height=h, confidence=confidence)
-                                lifting_method = 'VideoPose3D'
-                            else:
-                                pose_3d = estimate_3d_from_2d(pose_2d, confidence, frame.shape)
-                                lifting_method = 'heuristic'
+                            pose_3d = estimate_3d_from_2d(pose_2d, confidence, frame.shape)
+                            lifting_method = 'heuristic'
 
                             # YOLO 網球拍偵測
                             hand_info = None
@@ -1458,86 +1397,251 @@ def extract_pose_from_video():
         return jsonify({'success': False, 'error': f'處理失敗: {str(e)}'}), 500
 
 
+@app.route('/api/poseaug/poses/<file_id>', methods=['GET'])
+def get_saved_poses(file_id):
+    """取得分析時已預先提取的 3D 姿態資料"""
+    if not _is_valid_uuid(file_id):
+        return jsonify({'success': False, 'error': '無效的 ID'}), 400
+    poses_file = os.path.join(app.config['OUTPUT_FOLDER'], f"{file_id}_poses.json")
+    if not os.path.exists(poses_file):
+        return jsonify({'success': False, 'error': '尚未產生姿態資料，請重新分析'}), 404
+    with open(poses_file, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    data['success'] = True
+    return jsonify(data)
+
+
+@app.route('/api/poseaug/extract-from-fileid/<file_id>', methods=['POST'])
+def extract_pose_from_fileid(file_id):
+    """從已上傳的影片 (by file_id) 提取姿態，供 ResultsPage 直接使用"""
+    if not _is_valid_uuid(file_id):
+        return jsonify({'success': False, 'error': '無效的 ID'}), 400
+    if not POSEAUG_AVAILABLE:
+        return jsonify({'success': False, 'error': 'PoseAug 模組不可用'}), 503
+
+    metadata = load_metadata()
+    if file_id not in metadata:
+        return jsonify({'success': False, 'error': '找不到影片記錄'}), 404
+
+    # 嘗試從 metadata 取路徑，否則自行推算（舊記錄沒有 file_path 欄位）
+    video_path = metadata[file_id].get('file_path')
+    if not video_path or not os.path.exists(video_path):
+        original_filename = metadata[file_id].get('original_filename', '')
+        ext = original_filename.rsplit('.', 1)[1].lower() if '.' in original_filename else 'mp4'
+        video_path = os.path.join(app.config['UPLOAD_FOLDER'], f"{file_id}.{ext}")
+    if not os.path.exists(video_path):
+        return jsonify({'success': False, 'error': '影片檔案不存在'}), 404
+
+    # 讀取 fps 以動態決定 frame_skip/max_frames
+    _probe = cv2.VideoCapture(video_path)
+    probe_fps = _probe.get(cv2.CAP_PROP_FPS) or 30
+    probe_total = int(_probe.get(cv2.CAP_PROP_FRAME_COUNT))
+    _probe.release()
+
+    default_skip = max(1, round(probe_fps / 10))
+    frame_skip = int(request.form.get('frame_skip', default_skip))
+    max_frames = int(request.form.get('max_frames', probe_total // frame_skip + 1))
+
+    from pose_detector_singleton import get_pose_detector
+    detector = get_pose_detector(model_size=POSE_MODEL_SIZE)
+    if detector is None:
+        return jsonify({'success': False, 'error': '姿態檢測模組不可用'}), 503
+
+    cap = None
+    extracted_poses = []
+    fps = 30
+    total_frames = 0
+
+    try:
+        cap = cv2.VideoCapture(video_path)
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        frame_count = 0
+        processed_count = 0
+
+        while cap.isOpened() and processed_count < max_frames:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            if frame_count % frame_skip == 0:
+                poses = detector.detect_pose(frame)
+                if poses and len(poses) > 0:
+                    main_pose = poses[0]
+                    keypoints_raw = main_pose.get('keypoints_raw')
+                    if keypoints_raw is not None:
+                        pose_2d = np.array(keypoints_raw)[:, :2]
+                        confidence = np.array(keypoints_raw)[:, 2] if keypoints_raw.shape[1] > 2 else np.ones(17)
+                        h, w = frame.shape[:2]
+                        if VIDEOPOSE3D_AVAILABLE and videopose3d_lifter and videopose3d_lifter.weights_loaded:
+                            pose_3d = videopose3d_lifter.lift(pose_2d, frame_width=w, frame_height=h, confidence=confidence)
+                            lifting_method_this = 'VideoPose3D'
+                        else:
+                            pose_3d = estimate_3d_from_2d(pose_2d, confidence, frame.shape)
+                            lifting_method_this = 'heuristic'
+
+                        hand_info = None
+                        if RACKET_DETECT_AVAILABLE and racket_detector:
+                            try:
+                                racket_data = racket_detector.detect(frame)
+                                if racket_data:
+                                    rc = np.array(racket_data['center_2d'])
+                                    dist_r = np.linalg.norm(rc - pose_2d[10])
+                                    dist_l = np.linalg.norm(rc - pose_2d[9])
+                                    matched = 'right' if dist_r < dist_l else 'left'
+                                    w3d = pose_3d[10] if matched == 'right' else pose_3d[9]
+                                    e3d = pose_3d[8] if matched == 'right' else pose_3d[7]
+                                    w2d = pose_2d[10] if matched == 'right' else pose_2d[9]
+                                    vectors_3d = compute_racket_3d_from_detection(
+                                        racket_data, w2d, w3d, e3d, w, h, 0.002
+                                    )
+                                    hand_info = {
+                                        'matched_hand': matched,
+                                        'racket_dir_3d': vectors_3d['racket_dir_3d'],
+                                        'palm_normal_3d': vectors_3d['palm_normal_3d'],
+                                        'racket_bbox': racket_data['bbox'],
+                                        'racket_conf': racket_data['confidence'],
+                                    }
+                            except Exception:
+                                pass
+
+                        ball_info = None
+                        try:
+                            ball_detections = tennis_tracker.detect_tennis_ball(frame)
+                            if ball_detections:
+                                best_ball = max(ball_detections, key=lambda d: d['confidence'])
+                                ball_info = {
+                                    'center_2d': list(best_ball['center']),
+                                    'bbox': list(best_ball['bbox']),
+                                    'confidence': best_ball['confidence'],
+                                    'size': list(best_ball['size']),
+                                }
+                        except Exception:
+                            pass
+
+                        extracted_poses.append({
+                            'frame_number': frame_count,
+                            'timestamp': frame_count / fps if fps > 0 else 0,
+                            'pose_2d': pose_2d.tolist(),
+                            'pose_3d': pose_3d.tolist(),
+                            'confidence': confidence.tolist(),
+                            'lifting_method': lifting_method_this,
+                            'hand_info': hand_info,
+                            'ball_info': ball_info,
+                        })
+                processed_count += 1
+            frame_count += 1
+    finally:
+        if cap is not None:
+            cap.release()
+
+    if not extracted_poses:
+        return jsonify({'success': False, 'error': '無法從影片中檢測到姿態'}), 400
+
+    # 全局軌跡計算 (同 extract_pose_from_video)
+    pelvis_2d_list = []
+    for ep in extracted_poses:
+        p2d = np.array(ep['pose_2d'])
+        pelvis_2d_list.append((p2d[11] + p2d[12]) / 2.0)
+
+    p2d_ref = np.array(extracted_poses[0]['pose_2d'])
+    p3d_ref = np.array(extracted_poses[0]['pose_3d'])
+    shoulder_2d = (p2d_ref[5] + p2d_ref[6]) / 2.0
+    hip_2d = (p2d_ref[11] + p2d_ref[12]) / 2.0
+    torso_2d_len = np.linalg.norm(shoulder_2d - hip_2d)
+    shoulder_3d = (p3d_ref[5] + np.array(p3d_ref[6])) / 2.0
+    hip_3d = (np.array(p3d_ref[11]) + np.array(p3d_ref[12])) / 2.0
+    torso_3d_len = np.linalg.norm(np.array(shoulder_3d) - np.array(hip_3d))
+    pixel_to_3d_scale = torso_3d_len / torso_2d_len if torso_2d_len > 10 else 0.002
+
+    for ep in extracted_poses:
+        p3d = np.array(ep['pose_3d'])
+        p3d[:, 1] -= p3d[:, 1].min()
+        ep['pose_3d'] = p3d.tolist()
+
+    ref_pelvis = pelvis_2d_list[0]
+    for i, ep in enumerate(extracted_poses):
+        dx = pelvis_2d_list[i] - ref_pelvis
+        ep['root_position'] = [float(-dx[0] * pixel_to_3d_scale), 0.0, float(-dx[1] * pixel_to_3d_scale)]
+        if ep.get('ball_info'):
+            bc = np.array(ep['ball_info']['center_2d'])
+            p2d = np.array(ep['pose_2d'])
+            ankle_y = max(p2d[15][1], p2d[16][1])
+            ball_height_px = ankle_y - bc[1]
+            ep['ball_info']['position_3d'] = [
+                float(-(bc[0] - ref_pelvis[0]) * pixel_to_3d_scale),
+                float(max(0.0, ball_height_px * pixel_to_3d_scale)),
+                float(-(bc[1] - ref_pelvis[1]) * pixel_to_3d_scale),
+            ]
+
+    # 時序平滑
+    _smooth_pose_sequence(extracted_poses)
+
+    methods = {p.get('lifting_method', 'heuristic') for p in extracted_poses}
+    return jsonify({
+        'success': True,
+        'video_info': {'fps': fps, 'total_frames': total_frames, 'extracted_frames': len(extracted_poses)},
+        'lifting_method': methods.pop() if len(methods) == 1 else 'mixed',
+        'poses': extracted_poses,
+        'keypoint_names': KEYPOINT_NAMES,
+        'skeleton_bones': SKELETON_BONES
+    })
+
+
 def estimate_3d_from_2d(pose_2d: np.ndarray, confidence: np.ndarray, frame_shape: tuple) -> np.ndarray:
     """
-    從 2D 姿態估計偽 3D 座標
-    使用骨骼結構和比例關係估計深度
+    從 2D 姿態估計偽 3D 座標。
 
-    Args:
-        pose_2d: [17, 2] 的 2D 關鍵點座標 (像素)
-        confidence: [17] 的置信度
-        frame_shape: (height, width, channels)
-
-    Returns:
-        pose_3d: [17, 3] 的歸一化 3D 座標
+    使用旋轉投影公式：若人體繞 Y 軸旋轉角度 θ，
+    則 Z_3d ≈ X_3d × tan(θ)
+    這樣每個關節的深度依照其 X 位置連續變化，避免離散的左/右分組。
     """
     height, width = frame_shape[:2]
 
-    # 歸一化 2D 座標到 [-1, 1] 範圍
-    pose_2d_norm = pose_2d.copy().astype(np.float32)
-    pose_2d_norm[:, 0] = (pose_2d_norm[:, 0] / width) * 2 - 1   # x: [-1, 1]
-    pose_2d_norm[:, 1] = -((pose_2d_norm[:, 1] / height) * 2 - 1)  # y: [-1, 1], 翻轉 y 軸
+    # 1. 歸一化到 [-1, 1]，翻轉 Y
+    norm = pose_2d.copy().astype(np.float32)
+    norm[:, 0] = (norm[:, 0] / width) * 2 - 1
+    norm[:, 1] = -((norm[:, 1] / height) * 2 - 1)
 
-    # 計算骨骼長度用於深度估計
-    # 軀幹參考: 肩膀到臀部的距離
-    left_shoulder = pose_2d_norm[5]
-    right_shoulder = pose_2d_norm[6]
-    left_hip = pose_2d_norm[11]
-    right_hip = pose_2d_norm[12]
+    # 2. 以骨盆為根節點
+    pelvis = (norm[11] + norm[12]) / 2.0
+    norm -= pelvis
 
-    shoulder_center = (left_shoulder + right_shoulder) / 2
-    hip_center = (left_hip + right_hip) / 2
-    torso_length = np.linalg.norm(shoulder_center - hip_center)
+    # 3. 縮放：軀幹長度 = 0.5 單位
+    shoulder_center = (norm[5] + norm[6]) / 2.0
+    torso_len = float(np.linalg.norm(shoulder_center)) + 1e-6
+    scale = 0.5 / torso_len
+    norm *= scale
 
-    # 參考軀幹長度 (假設標準軀幹長度為 0.5 單位)
-    reference_torso = 0.5
-    scale = reference_torso / (torso_length + 1e-6)
-
-    # 初始化 3D 座標
     pose_3d = np.zeros((17, 3), dtype=np.float32)
-    pose_3d[:, :2] = pose_2d_norm * scale
+    pose_3d[:, :2] = norm
 
-    # 估計深度 (z 座標)
-    # 基於身體部位的相對深度關係
-    # 軀幹中心為 z=0
-    body_center = (shoulder_center + hip_center) / 2
+    # 4. 旋轉投影：用肩膀寬度推算旋轉角 θ
+    ls_x = float(pose_3d[5, 0])
+    rs_x = float(pose_3d[6, 0])
+    observed_sep = abs(ls_x - rs_x)
+    expected_sep = 0.4   # 正面全開時的歸一化肩寬
 
-    # 深度估計規則:
-    # - 肩膀和臀部在同一平面 (z ≈ 0)
-    # - 手肘和膝蓋稍微向前 (z > 0) 或向後 (z < 0) 根據角度
-    # - 手腕和腳踝可能更向前或向後
+    cos_a = min(observed_sep / expected_sep, 1.0)
+    if cos_a > 0.05:
+        sin_a = (1.0 - cos_a ** 2) ** 0.5
+        tan_a = min(sin_a / cos_a, 2.0)   # 限制極端側身時的放大
 
-    # 簡化的深度分配
-    depth_map = {
-        0: 0.1,    # nose (slightly forward)
-        1: 0.05,   # left_eye
-        2: 0.05,   # right_eye
-        3: 0.0,    # left_ear
-        4: 0.0,    # right_ear
-        5: 0.0,    # left_shoulder
-        6: 0.0,    # right_shoulder
-        7: 0.05,   # left_elbow
-        8: 0.05,   # right_elbow
-        9: 0.1,    # left_wrist
-        10: 0.1,   # right_wrist
-        11: 0.0,   # left_hip
-        12: 0.0,   # right_hip
-        13: 0.05,  # left_knee
-        14: 0.05,  # right_knee
-        15: 0.0,   # left_ankle
-        16: 0.0,   # right_ankle
-    }
+        # 旋轉方向：YOLO 左肩(idx5)在畫面右側（ls_x > rs_x）→ 人面向右 → sign=+1
+        sign = 1.0 if ls_x >= rs_x else -1.0
 
-    for i in range(17):
-        pose_3d[i, 2] = depth_map.get(i, 0.0)
+        # Z = sign × X × tan(θ)：X 越偏一側，深度越大
+        for i in range(17):
+            if confidence[i] >= 0.2:
+                pose_3d[i, 2] = sign * pose_3d[i, 0] * tan_a
 
-    # 根據置信度調整 (低置信度的點深度設為 0)
+    # 5. 頭部 Z 限幅（鼻子/眼睛/耳朵不應有極端深度差）
+    for i in range(5):
+        pose_3d[i, 2] = float(np.clip(pose_3d[i, 2], -0.12, 0.12))
+
+    # 6. 低置信度關節深度歸零
     for i in range(17):
         if confidence[i] < 0.3:
             pose_3d[i, 2] = 0.0
-
-    # 將整體移動到原點附近
-    pose_3d -= pose_3d.mean(axis=0)
 
     return pose_3d
 
@@ -2141,14 +2245,8 @@ if __name__ == '__main__':
     print(f"輸出目錄 (output): {OUTPUT_FOLDER}")
     print(f"元數據檔案: {METADATA_FILE}")
     print(f"姿態辨識: {'已啟用 (YOLO11' + POSE_MODEL_SIZE + '-pose)' if USE_POSE else '已停用'}")
-    print(f"3D 重建: {'已啟用' if MULTIVIEW_3D_AVAILABLE else '未啟用'}")
     print(f"PoseAug 姿態增強: {'已啟用' if POSEAUG_AVAILABLE else '未啟用'}")
     print(f"PoseAug GAN: {'已啟用' if POSEAUG_GAN_AVAILABLE else '未啟用'}")
-    if VIDEOPOSE3D_AVAILABLE and videopose3d_lifter:
-        vp_status = videopose3d_lifter.get_status()
-        print(f"VideoPose3D 2D->3D: 已啟用 (weights={'loaded' if vp_status['weights_loaded'] else 'NOT loaded'}, params={vp_status['model_params']:,})")
-    else:
-        print(f"VideoPose3D 2D->3D: 未啟用 (使用啟發式 fallback)")
     print("伺服器地址: http://localhost:5000")
     print("=====================================================")
     app.run(debug=True, host='0.0.0.0', port=5000)

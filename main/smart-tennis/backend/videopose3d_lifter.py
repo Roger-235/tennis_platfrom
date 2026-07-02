@@ -333,12 +333,8 @@ class VideoPose3DLifter:
         # 6. H36M 16 3D → COCO 17 3D
         coco_3d = h36m16_3d_to_coco17_3d(h36m_3d_np)
 
-        # 7. 置信度過濾
-        if confidence is not None:
-            for i in range(17):
-                if confidence[i] < 0.3:
-                    coco_3d[i] = 0.0
-
+        # 不在此處做硬歸零：低置信度時將關節設為 (0,0,0) 會造成骨架「彈」到原點，
+        # 時序平滑（One Euro Filter）在上層處理
         return coco_3d
 
     def lift_batch(self, coco_2d_batch: np.ndarray, frame_width: float, frame_height: float) -> np.ndarray:

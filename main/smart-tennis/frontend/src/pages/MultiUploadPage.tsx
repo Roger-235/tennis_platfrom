@@ -1,35 +1,42 @@
 import React, { useState, useCallback, useMemo } from 'react';
 import { useDropzone } from 'react-dropzone';
 import { useNavigate } from 'react-router-dom';
-import { uploadVideo } from '../services/api'; 
+import { uploadVideo } from '../services/api';
+import FileSizeErrorModal from '../components/FileSizeErrorModal';
+
+const MAX_SIZE_MB = 500;
 // 假設您在 '../services/api' 中有 uploadVideo 函數的定義
 
 // 定義一個用於記錄上傳檔案的介面
 interface UploadFileWithMeta {
-    file: File; 
-    personName?: string; 
+    file: File;
+    personName?: string;
+    dominantHand: 'left' | 'right';
     uploadStatus?: 'pending' | 'uploading' | 'success' | 'failed' | 'analyzing' | 'analysis_failed';
     uploadProgress?: number;
-    fileId?: string; 
-    errorMessage?: string; 
-    originalFileName: string; // 💥 新增: 原始檔案名稱
+    fileId?: string;
+    errorMessage?: string;
+    originalFileName: string;
 }
 
 const MultiUploadPage: React.FC = () => {
     const [personName, setPersonName] = useState<string>('');
+    const [dominantHand, setDominantHand] = useState<'left' | 'right'>('right');
     const [filesToUpload, setFilesToUpload] = useState<UploadFileWithMeta[]>([]);
     const [isUploading, setIsUploading] = useState(false);
     const [globalError, setGlobalError] = useState<string | null>(null);
+    const [sizeErrorFiles, setSizeErrorFiles] = useState<{ name: string; sizeMB: number }[]>([]);
     const navigate = useNavigate();
 
     // 處理檔案拖放或選擇
     const onDrop = useCallback((acceptedFiles: File[]) => {
         const newFiles: UploadFileWithMeta[] = acceptedFiles.map(file => ({
-            file: file, // 儲存原始檔案
-            personName: personName || '未命名', 
+            file: file,
+            personName: personName || '未命名',
+            dominantHand,
             uploadStatus: 'pending',
             uploadProgress: 0,
-            originalFileName: file.name, // 💥 記錄原始檔案名稱
+            originalFileName: file.name,
         }));
         
         setFilesToUpload(prevFiles => [...prevFiles, ...newFiles]);
@@ -99,7 +106,7 @@ const MultiUploadPage: React.FC = () => {
 
             try {
                 // 傳遞已檢查的 fileToUpload (Blob) 和人名
-                const result = await uploadVideo(fileToUpload, metaFile.personName || '未命名', (progress) => {
+                const result = await uploadVideo(fileToUpload, metaFile.personName || '未命名', metaFile.dominantHand, (progress) => {
                     // 使用 setFilesToUpload 函數式更新確保進度條同步
                     setFilesToUpload(prev => prev.map((f, index) => 
                         index === i ? { ...f, uploadProgress: progress } : f
@@ -188,15 +195,23 @@ const MultiUploadPage: React.FC = () => {
         [filesToUpload]
     );
     
+    const onDropRejected = useCallback((rejectedFiles: any[]) => {
+        const oversized = rejectedFiles
+            .filter(r => r.errors?.some((e: any) => e.code === 'file-too-large'))
+            .map(r => ({ name: r.file.name, sizeMB: r.file.size / (1024 * 1024) }));
+        if (oversized.length > 0) setSizeErrorFiles(oversized);
+    }, []);
+
     // Dropzone 配置
     const { getRootProps, getInputProps, isDragActive } = useDropzone({
         onDrop,
+        onDropRejected,
         accept: {
             'video/*': ['.mp4', '.avi', '.mov', '.mkv']
         },
-        maxSize: 100 * 1024 * 1024,
+        maxSize: MAX_SIZE_MB * 1024 * 1024,
         multiple: true,
-        disabled: isUploading 
+        disabled: isUploading
     });
 
     // 確定上傳按鈕的文字
@@ -217,33 +232,67 @@ const MultiUploadPage: React.FC = () => {
 
     return (
         <div className="max-w-4xl mx-auto">
+            <FileSizeErrorModal
+                files={sizeErrorFiles}
+                maxSizeMB={MAX_SIZE_MB}
+                onClose={() => setSizeErrorFiles([])}
+            />
             <div className="text-center mb-8">
                 <h1 className="text-4xl font-bold text-gray-800 mb-4">
                     🎾 上傳多個網球影片
                 </h1>
                 <p className="text-lg text-gray-600">
-                    支援 MP4、AVI、MOV、MKV 格式，檔案大小限制 100MB / 單個檔案
+                    支援 MP4、AVI、MOV、MKV 格式，檔案大小限制 500MB / 單個檔案
                 </p>
             </div>
 
             <div className="bg-white rounded-lg shadow-lg p-8 mb-6">
-                {/* 1. 人名輸入欄位 */}
-                <div className="mb-6">
-                    <label 
-                        htmlFor="person-name-input" 
-                        className="block text-lg font-medium text-gray-700 mb-2"
-                    >
-                        🧑 欲分析球員姓名
-                    </label>
-                    <input
-                        id="person-name-input" 
-                        type="text"
-                        value={personName}
-                        onChange={handleNameChange}
-                        placeholder="請輸入球員姓名 (e.g., 王小明)"
-                        className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 text-gray-900"
-                        disabled={isUploading}
-                    />
+                {/* 1. 人名輸入欄位 + 慣用手 */}
+                <div className="mb-6 space-y-4">
+                    <div>
+                        <label
+                            htmlFor="person-name-input"
+                            className="block text-lg font-medium text-gray-700 mb-2"
+                        >
+                            🧑 欲分析球員姓名
+                        </label>
+                        <input
+                            id="person-name-input"
+                            type="text"
+                            value={personName}
+                            onChange={handleNameChange}
+                            placeholder="請輸入球員姓名 (e.g., 王小明)"
+                            className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 text-gray-900"
+                            disabled={isUploading}
+                        />
+                    </div>
+                    <div>
+                        <label className="block text-sm font-medium text-gray-700 mb-2">
+                            慣用手
+                        </label>
+                        <div className="flex gap-6">
+                            <label className="flex items-center gap-2 cursor-pointer">
+                                <input
+                                    type="radio"
+                                    value="right"
+                                    checked={dominantHand === 'right'}
+                                    onChange={() => setDominantHand('right')}
+                                    disabled={isUploading}
+                                />
+                                <span className="text-gray-700">右手</span>
+                            </label>
+                            <label className="flex items-center gap-2 cursor-pointer">
+                                <input
+                                    type="radio"
+                                    value="left"
+                                    checked={dominantHand === 'left'}
+                                    onChange={() => setDominantHand('left')}
+                                    disabled={isUploading}
+                                />
+                                <span className="text-gray-700">左手</span>
+                            </label>
+                        </div>
+                    </div>
                 </div>
 
                 {/* 2. 拖放區域 */}
